@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useRef, useMemo } from "react";
+import { useState, useEffect, useRef, useMemo, useCallback } from "react";
 import {
   UploadCloud,
   FileSpreadsheet,
@@ -37,6 +37,7 @@ import {
 } from "lucide-react";
 import { useMenuPermissions } from "@/components/providers/PermissionProvider";
 import { cn } from "@/lib/utils";
+import TablePagination from "@/components/ui/TablePagination";
 
 interface Cabang {
   id_cabang: number;
@@ -71,6 +72,7 @@ interface PreviewData {
     total_transaksi: number;
     total_item_detail: number;
     total_omset: number;
+    total_transaksi_nol?: number;
     tanggal_terawal: string | null;
     tanggal_terakhir: string | null;
     metode_pembayaran: Record<string, number>;
@@ -155,6 +157,14 @@ export default function MigrasiDataPage() {
   const [preview, setPreview] = useState<PreviewData | null>(null);
   const [previewSubTab, setPreviewSubTab] = useState<"barang" | "stok" | "transaksi">("barang");
   const [previewSearch, setPreviewSearch] = useState("");
+  const [debouncedPreviewSearch, setDebouncedPreviewSearch] = useState("");
+  const [previewPage, setPreviewPage] = useState(1);
+  const [previewLimit, setPreviewLimit] = useState(25);
+  const [previewItems, setPreviewItems] = useState<any[]>([]);
+  const [previewTotal, setPreviewTotal] = useState(0);
+  const [previewTotalPages, setPreviewTotalPages] = useState(1);
+  const [loadingPreviewPage, setLoadingPreviewPage] = useState(false);
+  const [onlyZeroFilter, setOnlyZeroFilter] = useState(false);
 
   // Options State
   const [importMaster, setImportMaster] = useState(true);
@@ -182,7 +192,7 @@ export default function MigrasiDataPage() {
 
   const showToast = (message: string, type: "success" | "error" | "warning" = "success") => {
     setToast({ message, type });
-    setTimeout(() => setToast(null), 4000);
+    setTimeout(() => setToast(null), type === "success" ? 4000 : 6000);
   };
 
   const handleExecuteRollback = async () => {
@@ -318,6 +328,10 @@ export default function MigrasiDataPage() {
       if (parsed.ok && parsed.data) {
         const data: PreviewData = parsed.data;
         setPreview(data);
+        setPreviewPage(1);
+        setPreviewSearch("");
+        setDebouncedPreviewSearch("");
+        setOnlyZeroFilter(false);
 
         // Smart preset for options based on detected type
         if (data.tipe_terdeteksi === "TRANSAKSI") {
@@ -325,20 +339,34 @@ export default function MigrasiDataPage() {
           setImportStok(false);
           setImportTransaksi(true);
           setPreviewSubTab("transaksi");
+          setPreviewItems((data.transaksi_historis.sample || []).slice(0, previewLimit));
+          setPreviewTotal(data.transaksi_historis.total_transaksi || 0);
         } else if (data.tipe_terdeteksi === "MASTER_STOK") {
           setImportMaster(true);
           setImportStok(true);
           setImportTransaksi(false);
           setPreviewSubTab("barang");
+          setPreviewItems((data.master_barang.sample || []).slice(0, previewLimit));
+          setPreviewTotal(data.master_barang.total || 0);
         } else {
           setImportMaster(true);
           setImportStok(true);
           setImportTransaksi(true);
           setPreviewSubTab("barang");
+          setPreviewItems((data.master_barang.sample || []).slice(0, previewLimit));
+          setPreviewTotal(data.master_barang.total || 0);
         }
 
         setStep(2);
-        showToast("Berkas berhasil dianalisa! Silakan tinjau ringkasan data.", "success");
+        const zeroCount = data.transaksi_historis?.total_transaksi_nol || 0;
+        if (zeroCount > 0) {
+          showToast(
+            `Berkas berhasil dianalisa, namun ditemukan ${zeroCount.toLocaleString("id-ID")} transaksi dengan Total Akhir Rp 0!`,
+            "warning"
+          );
+        } else {
+          showToast("Berkas berhasil dianalisa! Silakan tinjau ringkasan data.", "success");
+        }
       } else {
         showToast(parsed.error || "Gagal menganalisa berkas migrasi.", "error");
       }
@@ -452,6 +480,13 @@ export default function MigrasiDataPage() {
     setFile(null);
     setTargetType("AUTO");
     setPreview(null);
+    setPreviewSearch("");
+    setDebouncedPreviewSearch("");
+    setPreviewPage(1);
+    setPreviewItems([]);
+    setPreviewTotal(0);
+    setPreviewTotalPages(1);
+    setOnlyZeroFilter(false);
     setCommitResult(null);
     setTerminalLogs([]);
     setCommitProgress(0);
@@ -504,36 +539,56 @@ export default function MigrasiDataPage() {
     return score;
   }, [preview]);
 
-  // Filtered sample preview
-  const filteredSamples = useMemo(() => {
-    if (!preview) return [];
-    const term = previewSearch.toLowerCase().trim();
-    if (previewSubTab === "barang") {
-      if (!term) return preview.master_barang.sample;
-      return preview.master_barang.sample.filter(
-        (b) =>
-          b.nama_barang?.toLowerCase().includes(term) ||
-          b.barcode?.toLowerCase().includes(term) ||
-          b.departement?.toLowerCase().includes(term) ||
-          b.supplier?.toLowerCase().includes(term)
-      );
-    } else if (previewSubTab === "stok") {
-      if (!term) return preview.stok_cabang.sample;
-      return preview.stok_cabang.sample.filter(
-        (s) =>
-          s.nama_barang?.toLowerCase().includes(term) ||
-          s.barcode?.toLowerCase().includes(term)
-      );
-    } else {
-      if (!term) return preview.transaksi_historis.sample;
-      return preview.transaksi_historis.sample.filter(
-        (t) =>
-          t.no_invoice?.toLowerCase().includes(term) ||
-          t.nama_pelanggan?.toLowerCase().includes(term) ||
-          t.nm_user?.toLowerCase().includes(term)
-      );
+  // Debounce search input for Step 2 server-side preview pagination
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedPreviewSearch(previewSearch);
+      setPreviewPage(1);
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [previewSearch]);
+
+  // Fetch paginated preview items from backend cache
+  const fetchPreviewPage = useCallback(async () => {
+    if (step !== 2 || !preview?.job_id) return;
+    setLoadingPreviewPage(true);
+    try {
+      const params = new URLSearchParams({
+        tab: previewSubTab,
+        page: String(previewPage),
+        limit: String(previewLimit),
+      });
+      if (debouncedPreviewSearch.trim()) {
+        params.set("search", debouncedPreviewSearch.trim());
+      }
+      if (previewSubTab === "transaksi" && onlyZeroFilter) {
+        params.set("only_zero", "true");
+      }
+      const res = await fetch(`/api/migrasi/preview/${preview.job_id}?${params.toString()}`);
+      const parsed = await parseJsonResponseSafe(res);
+      if (parsed.ok && parsed.data) {
+        setPreviewItems(parsed.data.items || []);
+        setPreviewTotal(parsed.data.pagination?.total || 0);
+        setPreviewTotalPages(parsed.data.pagination?.totalPages || 1);
+      }
+    } catch (err) {
+      console.error("Gagal memuat halaman pratinjau migrasi:", err);
+    } finally {
+      setLoadingPreviewPage(false);
     }
-  }, [preview, previewSubTab, previewSearch]);
+  }, [step, preview?.job_id, previewSubTab, previewPage, previewLimit, debouncedPreviewSearch, onlyZeroFilter]);
+
+  useEffect(() => {
+    fetchPreviewPage();
+  }, [fetchPreviewPage]);
+
+  // Tab total for current preview sub-tab
+  const activeTabTotal = useMemo(() => {
+    if (!preview) return 0;
+    if (previewSubTab === "barang") return preview.master_barang.total;
+    if (previewSubTab === "stok") return preview.stok_cabang.total_item;
+    return preview.transaksi_historis.total_transaksi;
+  }, [preview, previewSubTab]);
 
   // Filtered Logs
   const filteredLogs = useMemo(() => {
@@ -1089,6 +1144,41 @@ export default function MigrasiDataPage() {
                   </div>
                 </div>
 
+                {/* Zero-Total Transaction Notification Banner */}
+                {(preview.transaksi_historis.total_transaksi_nol || 0) > 0 && (
+                  <div className="p-3.5 rounded-2xl bg-rose-500/10 border border-rose-500/30 text-on-surface text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="flex items-start gap-2.5">
+                      <AlertCircle className="w-4 h-4 text-rose-500 shrink-0 mt-0.5" />
+                      <div>
+                        <div className="font-bold text-rose-600 dark:text-rose-400">
+                          Notifikasi: Ditemukan {(preview.transaksi_historis.total_transaksi_nol || 0).toLocaleString("id-ID")} Transaksi Bernilai Total Rp 0
+                        </div>
+                        <p className="text-[11px] text-on-surface-variant mt-0.5">
+                          Silakan periksa baris transaksi bertotal Rp 0 di tabel bawah sebelum melanjutkan ke tahap konfigurasi.
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPreviewSubTab("transaksi");
+                        setOnlyZeroFilter((prev) => (previewSubTab === "transaksi" ? !prev : true));
+                        setPreviewPage(1);
+                      }}
+                      className={cn(
+                        "px-3 py-1.5 rounded-xl text-[11px] font-bold border transition-all shrink-0 cursor-pointer",
+                        previewSubTab === "transaksi" && onlyZeroFilter
+                          ? "bg-rose-600 text-white border-rose-600"
+                          : "bg-surface border-rose-500/40 text-rose-600 dark:text-rose-400 hover:bg-rose-500/10"
+                      )}
+                    >
+                      {previewSubTab === "transaksi" && onlyZeroFilter
+                        ? "Tampilkan Semua Transaksi"
+                        : `Lihat ${(preview.transaksi_historis.total_transaksi_nol || 0).toLocaleString("id-ID")} Transaksi Rp 0`}
+                    </button>
+                  </div>
+                )}
+
                 {/* Warnings Banner if any */}
                 {preview.warnings.length > 0 && (
                   <div className="p-3.5 rounded-2xl bg-amber-500/10 border border-amber-500/30 text-on-surface text-xs space-y-1">
@@ -1104,9 +1194,15 @@ export default function MigrasiDataPage() {
 
                 {/* Sub-Tab Navigation & Search Bar */}
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div className="flex items-center p-1 bg-surface-container rounded-xl border border-outline-variant/40 shrink-0">
+                  <div className="flex items-center p-1 bg-surface-container rounded-xl border border-outline-variant/40 shrink-0 flex-wrap">
                     <button
-                      onClick={() => { setPreviewSubTab("barang"); setPreviewSearch(""); }}
+                      onClick={() => {
+                        setPreviewSubTab("barang");
+                        setPreviewSearch("");
+                        setDebouncedPreviewSearch("");
+                        setOnlyZeroFilter(false);
+                        setPreviewPage(1);
+                      }}
                       className={cn(
                         "px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer",
                         previewSubTab === "barang"
@@ -1117,7 +1213,13 @@ export default function MigrasiDataPage() {
                       Master Barang ({preview.master_barang.total.toLocaleString()})
                     </button>
                     <button
-                      onClick={() => { setPreviewSubTab("stok"); setPreviewSearch(""); }}
+                      onClick={() => {
+                        setPreviewSubTab("stok");
+                        setPreviewSearch("");
+                        setDebouncedPreviewSearch("");
+                        setOnlyZeroFilter(false);
+                        setPreviewPage(1);
+                      }}
                       className={cn(
                         "px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer",
                         previewSubTab === "stok"
@@ -1128,7 +1230,12 @@ export default function MigrasiDataPage() {
                       Stok Cabang ({preview.stok_cabang.total_item.toLocaleString()})
                     </button>
                     <button
-                      onClick={() => { setPreviewSubTab("transaksi"); setPreviewSearch(""); }}
+                      onClick={() => {
+                        setPreviewSubTab("transaksi");
+                        setPreviewSearch("");
+                        setDebouncedPreviewSearch("");
+                        setPreviewPage(1);
+                      }}
                       className={cn(
                         "px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer",
                         previewSubTab === "transaksi"
@@ -1140,15 +1247,36 @@ export default function MigrasiDataPage() {
                     </button>
                   </div>
 
-                  <div className="relative w-full sm:w-72">
-                    <Search className="w-3.5 h-3.5 text-on-surface-variant absolute left-3 top-2.5" />
-                    <input
-                      type="text"
-                      placeholder="Cari dalam 50 sampel pratinjau..."
-                      value={previewSearch}
-                      onChange={(e) => setPreviewSearch(e.target.value)}
-                      className="w-full bg-surface border border-outline-variant text-on-surface rounded-xl pl-8 pr-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-primary/30"
-                    />
+                  <div className="flex items-center gap-2 w-full sm:w-auto">
+                    {previewSubTab === "transaksi" && (preview.transaksi_historis.total_transaksi_nol || 0) > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOnlyZeroFilter((v) => !v);
+                          setPreviewPage(1);
+                        }}
+                        className={cn(
+                          "px-2.5 py-1.5 rounded-xl text-[11px] font-bold border flex items-center gap-1.5 transition-all shrink-0 cursor-pointer",
+                          onlyZeroFilter
+                            ? "bg-rose-600 text-white border-rose-600 shadow-xs"
+                            : "bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/30 hover:bg-rose-500/20"
+                        )}
+                      >
+                        <Filter className="w-3 h-3" />
+                        Rp 0 ({(preview.transaksi_historis.total_transaksi_nol || 0).toLocaleString("id-ID")})
+                      </button>
+                    )}
+
+                    <div className="relative w-full sm:w-72">
+                      <Search className="w-3.5 h-3.5 text-on-surface-variant absolute left-3 top-2.5" />
+                      <input
+                        type="text"
+                        placeholder={`Cari di seluruh ${activeTabTotal.toLocaleString("id-ID")} data...`}
+                        value={previewSearch}
+                        onChange={(e) => setPreviewSearch(e.target.value)}
+                        className="w-full bg-surface border border-outline-variant text-on-surface rounded-xl pl-8 pr-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-primary/30"
+                      />
+                    </div>
                   </div>
                 </div>
 
@@ -1160,26 +1288,26 @@ export default function MigrasiDataPage() {
                       <Info className="w-3.5 h-3.5 text-primary shrink-0" />
                       {previewSubTab === "barang" && (
                         <span>
-                          Menampilkan <strong>{filteredSamples.length} sampel awal</strong> dari total <strong>{preview.master_barang.total.toLocaleString()} barang valid</strong>.
+                          Menampilkan <strong>{previewItems.length} baris</strong> pada halaman {previewPage} dari total <strong>{previewTotal.toLocaleString("id-ID")} barang</strong>.
                         </span>
                       )}
                       {previewSubTab === "stok" && (
                         <span>
-                          Menampilkan <strong>{filteredSamples.length} sampel awal</strong> dari total <strong>{preview.stok_cabang.total_item.toLocaleString()} item stok</strong> ({preview.stok_cabang.total_qty.toLocaleString()} pcs).
+                          Menampilkan <strong>{previewItems.length} baris</strong> pada halaman {previewPage} dari total <strong>{previewTotal.toLocaleString("id-ID")} item stok</strong> ({preview.stok_cabang.total_qty.toLocaleString("id-ID")} pcs).
                         </span>
                       )}
                       {previewSubTab === "transaksi" && (
                         <span>
-                          Menampilkan <strong>{filteredSamples.length} sampel awal</strong> dari total <strong>{preview.transaksi_historis.total_transaksi.toLocaleString()} faktur nota</strong> (Rp {preview.transaksi_historis.total_omset.toLocaleString()}).
+                          Menampilkan <strong>{previewItems.length} nota</strong> pada halaman {previewPage} dari total <strong>{previewTotal.toLocaleString("id-ID")} faktur</strong> (Omset Total: Rp {preview.transaksi_historis.total_omset.toLocaleString("id-ID")}).
                         </span>
                       )}
                     </div>
                     <span className="text-[10px] bg-primary/10 text-primary font-bold px-2.5 py-0.5 rounded-full border border-primary/20 shrink-0 self-start sm:self-auto">
-                      Seluruh {previewSubTab === "barang" ? preview.master_barang.total.toLocaleString() : previewSubTab === "stok" ? preview.stok_cabang.total_item.toLocaleString() : preview.transaksi_historis.total_transaksi.toLocaleString()} data siap diimpor
+                      Seluruh {activeTabTotal.toLocaleString("id-ID")} data siap diimpor
                     </span>
                   </div>
 
-                  <div className="overflow-x-auto max-h-[320px]">
+                  <div className="overflow-x-auto max-h-[380px]">
                     {previewSubTab === "barang" && (
                       <table className="w-full text-xs text-left">
                         <thead className="sticky top-0 bg-surface-container text-on-surface-variant font-semibold border-b border-outline-variant/40 z-10">
@@ -1194,15 +1322,15 @@ export default function MigrasiDataPage() {
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-outline-variant/20">
-                          {filteredSamples.length === 0 ? (
+                          {previewItems.length === 0 ? (
                             <tr>
                               <td colSpan={7} className="p-6 text-center text-on-surface-variant">
-                                Tidak ada data yang sesuai pencarian.
+                                {loadingPreviewPage ? "Memuat data..." : "Tidak ada data yang sesuai pencarian."}
                               </td>
                             </tr>
                           ) : (
-                            filteredSamples.map((b: any, i: number) => (
-                              <tr key={i} className="hover:bg-surface-container-high/30 transition-colors">
+                            previewItems.map((b: any, i: number) => (
+                              <tr key={`${b.barcode}-${i}`} className="hover:bg-surface-container-high/30 transition-colors">
                                 <td className="p-2.5 font-mono font-bold text-primary">{b.barcode}</td>
                                 <td className="p-2.5 text-on-surface font-medium">{b.nama_barang}</td>
                                 <td className="p-2.5 text-on-surface-variant">{b.departement || "-"}</td>
@@ -1237,15 +1365,15 @@ export default function MigrasiDataPage() {
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-outline-variant/20">
-                          {filteredSamples.length === 0 ? (
+                          {previewItems.length === 0 ? (
                             <tr>
                               <td colSpan={3} className="p-6 text-center text-on-surface-variant">
-                                Tidak ada data yang sesuai pencarian.
+                                {loadingPreviewPage ? "Memuat data..." : "Tidak ada data yang sesuai pencarian."}
                               </td>
                             </tr>
                           ) : (
-                            filteredSamples.map((s: any, i: number) => (
-                              <tr key={i} className="hover:bg-surface-container-high/30 transition-colors">
+                            previewItems.map((s: any, i: number) => (
+                              <tr key={`${s.barcode}-${i}`} className="hover:bg-surface-container-high/30 transition-colors">
                                 <td className="p-2.5 font-mono font-bold text-primary">{s.barcode}</td>
                                 <td className="p-2.5 text-on-surface font-medium">{s.nama_barang}</td>
                                 <td className="p-2.5 text-right font-mono font-bold text-emerald-600 dark:text-emerald-400">
@@ -1272,35 +1400,65 @@ export default function MigrasiDataPage() {
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-outline-variant/20">
-                          {filteredSamples.length === 0 ? (
+                          {previewItems.length === 0 ? (
                             <tr>
                               <td colSpan={7} className="p-6 text-center text-on-surface-variant">
-                                Tidak ada data yang sesuai pencarian.
+                                {loadingPreviewPage ? "Memuat data..." : "Tidak ada data yang sesuai pencarian."}
                               </td>
                             </tr>
                           ) : (
-                            filteredSamples.map((t: any, i: number) => (
-                              <tr key={i} className="hover:bg-surface-container-high/30 transition-colors">
-                                <td className="p-2.5 font-mono font-bold text-primary">{t.no_invoice}</td>
-                                <td className="p-2.5 font-mono text-on-surface-variant">{t.tanggal_invoice} {t.jam_invoice}</td>
-                                <td className="p-2.5 text-on-surface font-medium">{t.nama_pelanggan}</td>
-                                <td className="p-2.5 text-on-surface-variant">{t.nm_user || "-"}</td>
-                                <td className="p-2.5 text-center">
-                                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-surface-container border border-outline-variant/40">
-                                    {t.jenis_pembayaran}
-                                  </span>
-                                </td>
-                                <td className="p-2.5 text-right font-mono font-bold text-on-surface">
-                                  Rp {t.total_akhir?.toLocaleString()}
-                                </td>
-                                <td className="p-2.5 text-center font-mono">{t.items?.length || 0}</td>
-                              </tr>
-                            ))
+                            previewItems.map((t: any, i: number) => {
+                              const isZero = Number(t.total_akhir) <= 0;
+                              return (
+                                <tr
+                                  key={`${t.no_invoice}-${i}`}
+                                  className={cn(
+                                    "transition-colors",
+                                    isZero ? "bg-rose-500/8 hover:bg-rose-500/15" : "hover:bg-surface-container-high/30"
+                                  )}
+                                >
+                                  <td className="p-2.5 font-mono font-bold text-primary">{t.no_invoice}</td>
+                                  <td className="p-2.5 font-mono text-on-surface-variant">{t.tanggal_invoice} {t.jam_invoice}</td>
+                                  <td className="p-2.5 text-on-surface font-medium">{t.nama_pelanggan}</td>
+                                  <td className="p-2.5 text-on-surface-variant">{t.nm_user || "-"}</td>
+                                  <td className="p-2.5 text-center">
+                                    <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-surface-container border border-outline-variant/40">
+                                      {t.jenis_pembayaran}
+                                    </span>
+                                  </td>
+                                  <td className="p-2.5 text-right font-mono font-bold">
+                                    {isZero ? (
+                                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-600 dark:text-rose-400 border border-rose-500/30 text-[11px]">
+                                        <AlertTriangle className="w-3 h-3" /> Rp 0
+                                      </span>
+                                    ) : (
+                                      <span className="text-on-surface">Rp {t.total_akhir?.toLocaleString()}</span>
+                                    )}
+                                  </td>
+                                  <td className="p-2.5 text-center font-mono">{t.items?.length || 0}</td>
+                                </tr>
+                              );
+                            })
                           )}
                         </tbody>
                       </table>
                     )}
                   </div>
+
+                  {/* Pagination Footer */}
+                  <TablePagination
+                    page={previewPage}
+                    limit={previewLimit}
+                    total={previewTotal}
+                    totalPages={previewTotalPages}
+                    onPageChange={(p) => setPreviewPage(p)}
+                    onLimitChange={(l) => {
+                      setPreviewLimit(l);
+                      setPreviewPage(1);
+                    }}
+                    isLoading={loadingPreviewPage}
+                    pageSizeOptions={[25, 50, 100, 250]}
+                  />
                 </div>
 
                 {/* Bottom Navigation Buttons */}
@@ -1392,7 +1550,7 @@ export default function MigrasiDataPage() {
 
                 {/* Duplicate Policy Card */}
                 <div className="p-4 rounded-2xl border border-outline-variant/40 bg-surface-container-low space-y-3">
-                  <h3 className="text-xs font-bold text-on-surface">Jika Barcode Sudah Ada di Database ERP:</h3>
+                  <h3 className="text-xs font-bold text-on-surface">Jika Barcode Barang atau Faktur Migrasi (MIG-) Sudah Ada di Database ERP:</h3>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     <button
                       type="button"
@@ -1408,7 +1566,7 @@ export default function MigrasiDataPage() {
                         <ShieldCheck className="w-4 h-4 text-primary" /> Lewati (Skip)
                       </div>
                       <p className="text-[10px] text-on-surface-variant mt-1">
-                        Direkomendasikan agar data produk yang sedang aktif di sistem tidak tertimpa.
+                        Direkomendasikan agar data barang maupun faktur migrasi yang sudah ada tidak ditimpa.
                       </p>
                     </button>
 
@@ -1426,7 +1584,7 @@ export default function MigrasiDataPage() {
                         <RefreshCw className="w-4 h-4 text-amber-500" /> Perbarui (Update)
                       </div>
                       <p className="text-[10px] text-on-surface-variant mt-1">
-                        Memperbarui nama barang, kategori, supplier, dan harga beli sesuai data berkas import.
+                        Memperbarui master barang serta faktur migrasi (MIG-) yang sudah ada di cabang ini sesuai data berkas import.
                       </p>
                     </button>
                   </div>
@@ -1575,6 +1733,11 @@ export default function MigrasiDataPage() {
                         <div className="text-lg font-black text-indigo-500 mt-0.5">
                           {(commitResult.transaksi_inserted || 0).toLocaleString()}
                         </div>
+                        {(commitResult.transaksi_updated || 0) > 0 && (
+                          <div className="text-[10px] text-amber-600 dark:text-amber-400 font-semibold mt-0.5">
+                            + {commitResult.transaksi_updated.toLocaleString()} diperbarui
+                          </div>
+                        )}
                       </div>
                     </div>
 
@@ -1582,7 +1745,7 @@ export default function MigrasiDataPage() {
                     <div className="p-3.5 rounded-2xl bg-surface border border-outline-variant/40 flex flex-wrap items-center justify-between gap-2.5">
                       <span className="text-xs font-semibold text-on-surface">Pintasan ke modul terkait:</span>
                       <div className="flex items-center flex-wrap gap-2">
-                        {commitResult.transaksi_inserted > 0 && (
+                        {(commitResult.transaksi_inserted > 0 || commitResult.transaksi_updated > 0) && (
                           <a
                             href="/penjualan/history?source=MIGRASI"
                             className="px-3 py-1.5 rounded-xl bg-purple-500/10 border border-purple-500/30 text-purple-700 dark:text-purple-300 hover:bg-purple-500/20 text-xs font-bold flex items-center gap-1.5 transition-all"
@@ -1949,7 +2112,8 @@ export default function MigrasiDataPage() {
                     <div>• Barang Baru: <strong className="text-on-surface">{selectedLogDetail.summary.master_inserted || 0}</strong></div>
                     <div>• Barang Diperbarui: <strong className="text-on-surface">{selectedLogDetail.summary.master_updated || 0}</strong></div>
                     <div>• Stok Disetel: <strong className="text-on-surface">{selectedLogDetail.summary.stok_updated || 0}</strong></div>
-                    <div>• Nota Penjualan: <strong className="text-on-surface">{selectedLogDetail.summary.transaksi_inserted || 0}</strong></div>
+                    <div>• Nota Penjualan Baru: <strong className="text-on-surface">{selectedLogDetail.summary.transaksi_inserted || 0}</strong></div>
+                    <div>• Nota Diperbarui: <strong className="text-on-surface">{selectedLogDetail.summary.transaksi_updated || 0}</strong></div>
                     <div>• Kategori Dibuat: <strong className="text-on-surface">{selectedLogDetail.summary.kategori_created || 0}</strong></div>
                     <div>• Supplier Dibuat: <strong className="text-on-surface">{selectedLogDetail.summary.supplier_created || 0}</strong></div>
                   </div>

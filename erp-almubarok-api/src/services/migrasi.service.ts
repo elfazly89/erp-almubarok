@@ -123,6 +123,7 @@ export interface MigrationPreviewData {
     total_transaksi: number;
     total_item_detail: number;
     total_omset: number;
+    total_transaksi_nol: number;
     tanggal_terawal: string | null;
     tanggal_terakhir: string | null;
     metode_pembayaran: Record<string, number>;
@@ -153,6 +154,7 @@ export interface MigrationResult {
   master_skipped: number;
   stok_updated: number;
   transaksi_inserted: number;
+  transaksi_updated: number;
   transaksi_skipped: number;
   kategori_created: number;
   supplier_created: number;
@@ -179,6 +181,30 @@ interface CachedJob {
 }
 
 const jobCache = new Map<string, CachedJob>();
+
+function loadMigrationJob(jobId: string): CachedJob | null {
+  if (!/^[a-zA-Z0-9-]+$/.test(jobId)) return null;
+  let cached = jobCache.get(jobId) || null;
+  if (!cached) {
+    const diskPath = path.join(TEMP_DIR, `${jobId}.json`);
+    if (fs.existsSync(diskPath)) {
+      try {
+        const raw = fs.readFileSync(diskPath, "utf8");
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed.preview) {
+          cached = {
+            preview: parsed.preview,
+            barangList: parsed.barangList || [],
+            transaksiList: parsed.transaksiList || [],
+            expiresAt: Date.now() + 60 * 60 * 1000,
+          };
+          jobCache.set(jobId, cached);
+        }
+      } catch {}
+    }
+  }
+  return cached;
+}
 
 // Clean up expired jobs every 15 minutes
 setInterval(() => {
@@ -822,34 +848,61 @@ export function parseSqlDump(sqlContent: string): {
 
 // ─── CSV / TSV PARSER (OPTIMIZED INDEX-SLICING) ──────────────────────────────
 
-function cleanCsvVal(val: string): string {
+function cleanCsvVal(val: string, wasQuoted: boolean = false): string {
   const trimmed = val.trim();
-  if ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'"))) {
-    return trimmed.substring(1, trimmed.length - 1).trim();
+  if (wasQuoted && trimmed.length >= 2 && trimmed[0] === '"' && trimmed[trimmed.length - 1] === '"') {
+    return trimmed.substring(1, trimmed.length - 1).replace(/""/g, '"').trim();
   }
   return trimmed;
 }
 
+/**
+ * Splits a CSV/TSV line following RFC 4180 quoting rules:
+ * - Only double quotes (") opening at field start toggle quote mode.
+ * - Single apostrophes (') such as names "FA'IS", "SU'UDI", "MA'RUFAH", "'ABDULLAH"
+ *   are ALWAYS treated as literal characters so column delimiters stay intact.
+ */
 export function splitCsvLine(line: string, delimiter: string): string[] {
   const result: string[] = [];
   let inQuotes = false;
+  let wasQuoted = false;
+  let atFieldStart = true;
   let start = 0;
   const len = line.length;
 
   for (let i = 0; i < len; i++) {
     const char = line[i];
-    if (char === '"' || char === "'") {
-      if (inQuotes && i + 1 < len && line[i + 1] === char) {
-        i++; // skip escaped quote
-      } else {
-        inQuotes = !inQuotes;
-      }
-    } else if (char === delimiter && !inQuotes) {
-      result.push(cleanCsvVal(line.substring(start, i)));
+
+    if (char === delimiter && !inQuotes) {
+      result.push(cleanCsvVal(line.substring(start, i), wasQuoted));
       start = i + 1;
+      wasQuoted = false;
+      atFieldStart = true;
+      continue;
+    }
+
+    if (inQuotes) {
+      if (char === '"') {
+        if (i + 1 < len && line[i + 1] === '"') {
+          i++; // skip escaped doubled quote ""
+          continue;
+        }
+        inQuotes = false;
+      }
+      continue;
+    }
+
+    if (atFieldStart) {
+      if (char === '"') {
+        inQuotes = true;
+        wasQuoted = true;
+        atFieldStart = false;
+      } else if (char !== " " && (delimiter === "\t" || char !== "\t")) {
+        atFieldStart = false;
+      }
     }
   }
-  result.push(cleanCsvVal(line.substring(start)));
+  result.push(cleanCsvVal(line.substring(start), wasQuoted));
   return result;
 }
 
@@ -1239,6 +1292,7 @@ export async function processUploadAndGeneratePreview(
   // 5. Transaksi metrics
   let totalOmset = 0;
   let totalItemDetail = 0;
+  let zeroTotalCount = 0;
   let minDate: string | null = null;
   let maxDate: string | null = null;
   const paymentMethods: Record<string, number> = {};
@@ -1247,6 +1301,7 @@ export async function processUploadAndGeneratePreview(
   transaksiList.forEach((t) => {
     totalOmset += t.total_akhir;
     totalItemDetail += t.items.length;
+    if (t.total_akhir <= 0) zeroTotalCount++;
     paymentMethods[t.jenis_pembayaran] = (paymentMethods[t.jenis_pembayaran] || 0) + 1;
     if (t.nm_user) cashiers.add(t.nm_user);
     if (!minDate || t.tanggal_invoice < minDate) minDate = t.tanggal_invoice;
@@ -1294,6 +1349,11 @@ export async function processUploadAndGeneratePreview(
   if (barangList.length === 0 && transaksiList.length === 0) {
     warnings.push("Tidak ditemukan data master barang maupun riwayat transaksi pada file ini. Pastikan format tabel sesuai.");
   }
+  if (zeroTotalCount > 0) {
+    warnings.push(
+      `⚠️ PERHATIAN: Ditemukan ${zeroTotalCount.toLocaleString("id-ID")} transaksi dengan Total Akhir Rp 0. Periksa baris yang ditandai pada tabel Review & Validasi.`
+    );
+  }
 
   const jobId = crypto.randomUUID();
   const previewData: MigrationPreviewData = {
@@ -1323,6 +1383,7 @@ export async function processUploadAndGeneratePreview(
       total_transaksi: transaksiList.length,
       total_item_detail: totalItemDetail,
       total_omset: totalOmset,
+      total_transaksi_nol: zeroTotalCount,
       tanggal_terawal: minDate,
       tanggal_terakhir: maxDate,
       metode_pembayaran: paymentMethods,
@@ -1352,23 +1413,120 @@ export async function processUploadAndGeneratePreview(
   return previewData;
 }
 
+// ─── PREVIEW PAGINATION & SEARCH (STEP 2 REVIEW & VALIDASI) ─────────────────
+
+export interface PreviewPageOptions {
+  job_id: string;
+  tab: "barang" | "stok" | "transaksi";
+  page: number;
+  limit: number;
+  search?: string;
+  only_zero?: boolean;
+}
+
+export async function getMigrationPreviewPage(opts: PreviewPageOptions): Promise<{
+  items: any[];
+  pagination: {
+    total: number;
+    page: number;
+    limit: number;
+    totalPages: number;
+  };
+}> {
+  const cached = loadMigrationJob(opts.job_id);
+  if (!cached) {
+    throw new Error("Sesi pratinjau migrasi telah kedaluwarsa atau tidak ditemukan. Silakan unggah ulang berkas.");
+  }
+
+  const term = (opts.search || "").trim().toLowerCase();
+  let filtered: any[] = [];
+
+  if (opts.tab === "barang") {
+    filtered = term
+      ? cached.barangList.filter(
+          (b) =>
+            b.nama_barang?.toLowerCase().includes(term) ||
+            b.barcode?.toLowerCase().includes(term) ||
+            b.kode_barang?.toLowerCase().includes(term) ||
+            b.departement?.toLowerCase().includes(term) ||
+            b.supplier?.toLowerCase().includes(term)
+        )
+      : cached.barangList;
+  } else if (opts.tab === "stok") {
+    const stokOnly = cached.barangList.filter((b) => b.stock > 0);
+    filtered = term
+      ? stokOnly.filter(
+          (b) =>
+            b.nama_barang?.toLowerCase().includes(term) ||
+            b.barcode?.toLowerCase().includes(term) ||
+            b.kode_barang?.toLowerCase().includes(term)
+        )
+      : stokOnly;
+  } else {
+    let list = cached.transaksiList;
+    if (opts.only_zero) {
+      list = list.filter((t) => Number(t.total_akhir) <= 0);
+    }
+    filtered = term
+      ? list.filter(
+          (t) =>
+            t.no_invoice?.toLowerCase().includes(term) ||
+            t.nama_pelanggan?.toLowerCase().includes(term) ||
+            t.nm_user?.toLowerCase().includes(term) ||
+            t.jenis_pembayaran?.toLowerCase().includes(term)
+        )
+      : list;
+  }
+
+  const safeLimit = Math.min(Math.max(Number(opts.limit) || 25, 1), 250);
+  const total = filtered.length;
+  const totalPages = Math.max(1, Math.ceil(total / safeLimit));
+  const safePage = Math.min(Math.max(Number(opts.page) || 1, 1), totalPages);
+  const offset = (safePage - 1) * safeLimit;
+
+  return {
+    items: filtered.slice(offset, offset + safeLimit),
+    pagination: {
+      total,
+      page: safePage,
+      limit: safeLimit,
+      totalPages,
+    },
+  };
+}
+
+function buildPenjualanDetailRows(
+  idPenjualan: number,
+  items: TransaksiGrouped["items"],
+  barcodeToId: Map<string, number>
+) {
+  return items.map((item) => {
+    let resolvedIdBarang: number | null = null;
+    if (item.kd_brg && barcodeToId.has(item.kd_brg.trim())) {
+      resolvedIdBarang = barcodeToId.get(item.kd_brg.trim())!;
+    }
+    return {
+      id_penjualan: idPenjualan,
+      id_barang: resolvedIdBarang,
+      nama_barang: item.nama_barang,
+      jumlah: item.jumlah,
+      satuan: item.satuan,
+      isi_satuan: item.isi_satuan,
+      harga_jual: Math.round(item.harga_jual),
+      harga_rata_saat_transaksi: Math.round(item.harga_rata),
+      diskon: Math.round(item.diskon),
+      subtotal: Math.round(item.subtotal),
+      jenis_item: item.jenis_item,
+    };
+  });
+}
+
 // ─── COMMIT MIGRATION (ATOMIC TRANSACTION) ────────────────────────────────────
 
 export async function commitMigration(opts: MigrationCommitOptions): Promise<MigrationResult> {
   const { job_id, id_cabang, id_user, import_master, import_stok, import_transaksi, mode_duplikat } = opts;
 
-  let cached = jobCache.get(job_id);
-  if (!cached) {
-    // Try to load from disk
-    const diskPath = path.join(TEMP_DIR, `${job_id}.json`);
-    if (fs.existsSync(diskPath)) {
-      try {
-        const raw = fs.readFileSync(diskPath, "utf8");
-        cached = JSON.parse(raw);
-      } catch {}
-    }
-  }
-
+  const cached = loadMigrationJob(job_id);
   if (!cached) {
     throw new Error("Sesi migrasi telah kedaluwarsa atau tidak ditemukan. Silakan upload ulang file.");
   }
@@ -1380,6 +1538,7 @@ export async function commitMigration(opts: MigrationCommitOptions): Promise<Mig
   let masterSkipped = 0;
   let stokUpdated = 0;
   let transaksiInserted = 0;
+  let transaksiUpdated = 0;
   let transaksiSkipped = 0;
   let kategoriCreated = 0;
   let supplierCreated = 0;
@@ -1672,38 +1831,42 @@ export async function commitMigration(opts: MigrationCommitOptions): Promise<Mig
         if (c.kode) custCache.set(c.kode.toLowerCase().trim(), c.id);
       });
 
-      // Preload existing invoices to avoid duplicate key constraint
-      const existingInvoices = new Set<string>();
-      const invRows = await tx.select({ no_invoice: penjualan.no_invoice }).from(penjualan);
-      invRows.forEach((r) => existingInvoices.add(r.no_invoice.trim().toUpperCase()));
+      // Preload existing invoices for this branch to handle SKIP vs UPDATE safely
+      const existingInvoicesMap = new Map<string, number>();
+      const invRows = await tx
+        .select({ id_penjualan: penjualan.id_penjualan, no_invoice: penjualan.no_invoice })
+        .from(penjualan)
+        .where(eq(penjualan.id_cabang, id_cabang));
+      invRows.forEach((r) => existingInvoicesMap.set(r.no_invoice.trim().toUpperCase(), r.id_penjualan));
 
-      const pendingSales: {
-        header: {
-          no_invoice: string;
-          tanggal_invoice: string;
-          jam_invoice: string;
-          id_pelanggan: number | null;
-          nama_pelanggan: string;
-          id_user: number;
-          id_cabang: number;
-          subtotal: number;
-          diskon: number;
-          total_akhir: number;
-          jenis_pembayaran: string;
-          jumlah_bayar: number;
-          created_at: string;
-        };
-        items: TransaksiGrouped["items"];
-      }[] = [];
+      type SaleHeaderPayload = {
+        no_invoice: string;
+        tanggal_invoice: string;
+        jam_invoice: string;
+        id_pelanggan: number | null;
+        nama_pelanggan: string;
+        id_user: number;
+        id_cabang: number;
+        subtotal: number;
+        diskon: number;
+        total_akhir: number;
+        jenis_pembayaran: string;
+        jumlah_bayar: number;
+        created_at: string;
+      };
+
+      const pendingSales: { header: SaleHeaderPayload; items: TransaksiGrouped["items"] }[] = [];
+      const pendingUpdates: { id_penjualan: number; header: SaleHeaderPayload; items: TransaksiGrouped["items"] }[] = [];
+      const processedInvoices = new Set<string>();
 
       for (const rawTr of transaksiList) {
         const tr = sanitizeTransaksiGrouped(rawTr);
         const invKey = tr.no_invoice.trim().toUpperCase();
-        if (existingInvoices.has(invKey)) {
+        if (processedInvoices.has(invKey)) {
           transaksiSkipped++;
           continue;
         }
-        existingInvoices.add(invKey);
+        processedInvoices.add(invKey);
 
         // Resolve user
         let userId = id_user;
@@ -1719,27 +1882,36 @@ export async function commitMigration(opts: MigrationCommitOptions): Promise<Mig
           custId = custCache.get(tr.nama_pelanggan.toLowerCase().trim())!;
         }
 
-        pendingSales.push({
-          header: {
-            no_invoice: tr.no_invoice,
-            tanggal_invoice: tr.tanggal_invoice,
-            jam_invoice: tr.jam_invoice,
-            id_pelanggan: custId,
-            nama_pelanggan: tr.nama_pelanggan,
-            id_user: userId,
-            id_cabang: id_cabang,
-            subtotal: tr.subtotal,
-            diskon: tr.diskon,
-            total_akhir: tr.total_akhir,
-            jenis_pembayaran: tr.jenis_pembayaran,
-            jumlah_bayar: tr.jumlah_bayar,
-            created_at: `${tr.tanggal_invoice} ${tr.jam_invoice}`,
-          },
-          items: tr.items,
-        });
+        const headerPayload: SaleHeaderPayload = {
+          no_invoice: tr.no_invoice,
+          tanggal_invoice: tr.tanggal_invoice,
+          jam_invoice: tr.jam_invoice,
+          id_pelanggan: custId,
+          nama_pelanggan: tr.nama_pelanggan,
+          id_user: userId,
+          id_cabang: id_cabang,
+          subtotal: tr.subtotal,
+          diskon: tr.diskon,
+          total_akhir: tr.total_akhir,
+          jenis_pembayaran: tr.jenis_pembayaran,
+          jumlah_bayar: tr.jumlah_bayar,
+          created_at: `${tr.tanggal_invoice} ${tr.jam_invoice}`,
+        };
+
+        const existingSaleId = existingInvoicesMap.get(invKey);
+        if (existingSaleId) {
+          if (mode_duplikat === "UPDATE" && invKey.startsWith("MIG-")) {
+            pendingUpdates.push({ id_penjualan: existingSaleId, header: headerPayload, items: tr.items });
+          } else {
+            transaksiSkipped++;
+          }
+          continue;
+        }
+
+        pendingSales.push({ header: headerPayload, items: tr.items });
       }
 
-      // Batch insert penjualan (chunk 300) & penjualan_detail (chunk 500) -> 30x lebih cepat, bebas timeout proxy
+      // Batch insert new penjualan (chunk 300) & penjualan_detail (chunk 500)
       const SALE_CHUNK_SIZE = 300;
       const DETAIL_CHUNK_SIZE = 500;
       for (let i = 0; i < pendingSales.length; i += SALE_CHUNK_SIZE) {
@@ -1758,26 +1930,7 @@ export async function commitMigration(opts: MigrationCommitOptions): Promise<Mig
         for (const s of saleChunk) {
           const idPenjualan = invoiceToSaleId.get(s.header.no_invoice.trim().toUpperCase());
           if (!idPenjualan) continue;
-
-          for (const item of s.items) {
-            let resolvedIdBarang: number | null = null;
-            if (item.kd_brg && barcodeToId.has(item.kd_brg.trim())) {
-              resolvedIdBarang = barcodeToId.get(item.kd_brg.trim())!;
-            }
-            detailRowsToInsert.push({
-              id_penjualan: idPenjualan,
-              id_barang: resolvedIdBarang,
-              nama_barang: item.nama_barang,
-              jumlah: item.jumlah,
-              satuan: item.satuan,
-              isi_satuan: item.isi_satuan,
-              harga_jual: Math.round(item.harga_jual),
-              harga_rata_saat_transaksi: Math.round(item.harga_rata),
-              diskon: Math.round(item.diskon),
-              subtotal: Math.round(item.subtotal),
-              jenis_item: item.jenis_item,
-            });
-          }
+          detailRowsToInsert.push(...buildPenjualanDetailRows(idPenjualan, s.items, barcodeToId));
           transaksiInserted++;
         }
 
@@ -1786,11 +1939,66 @@ export async function commitMigration(opts: MigrationCommitOptions): Promise<Mig
           await tx.insert(penjualan_detail).values(detChunk);
         }
       }
+
+      // Batch update existing MIG- penjualan when mode_duplikat === "UPDATE"
+      for (let i = 0; i < pendingUpdates.length; i += SALE_CHUNK_SIZE) {
+        const updateChunk = pendingUpdates.slice(i, i + SALE_CHUNK_SIZE);
+        const updateIds = updateChunk.map((u) => u.id_penjualan);
+        const valueTuples = updateChunk.map(
+          (u) => sql`(
+            ${u.id_penjualan}::int,
+            ${u.header.tanggal_invoice}::text,
+            ${u.header.jam_invoice}::text,
+            ${u.header.id_pelanggan}::int,
+            ${u.header.nama_pelanggan}::text,
+            ${u.header.id_user}::int,
+            ${u.header.subtotal}::numeric,
+            ${u.header.diskon}::numeric,
+            ${u.header.total_akhir}::numeric,
+            ${u.header.jenis_pembayaran}::text,
+            ${u.header.jumlah_bayar}::numeric,
+            ${u.header.created_at}::text
+          )`
+        );
+
+        await tx.execute(sql`
+          UPDATE penjualan AS p
+          SET tanggal_invoice = v.tanggal_invoice,
+              jam_invoice = v.jam_invoice,
+              id_pelanggan = v.id_pelanggan,
+              nama_pelanggan = v.nama_pelanggan,
+              id_user = v.id_user,
+              subtotal = v.subtotal,
+              diskon = v.diskon,
+              total_akhir = v.total_akhir,
+              jenis_pembayaran = v.jenis_pembayaran,
+              jumlah_bayar = v.jumlah_bayar,
+              created_at = v.created_at
+          FROM (VALUES ${sql.join(valueTuples, sql`, `)}) AS v(
+            id_penjualan, tanggal_invoice, jam_invoice, id_pelanggan, nama_pelanggan,
+            id_user, subtotal, diskon, total_akhir, jenis_pembayaran, jumlah_bayar, created_at
+          )
+          WHERE p.id_penjualan = v.id_penjualan
+        `);
+
+        await tx.delete(penjualan_detail).where(inArray(penjualan_detail.id_penjualan, updateIds));
+
+        const detailRowsToReinsert: any[] = [];
+        for (const u of updateChunk) {
+          detailRowsToReinsert.push(...buildPenjualanDetailRows(u.id_penjualan, u.items, barcodeToId));
+          transaksiUpdated++;
+        }
+
+        for (let j = 0; j < detailRowsToReinsert.length; j += DETAIL_CHUNK_SIZE) {
+          const detChunk = detailRowsToReinsert.slice(j, j + DETAIL_CHUNK_SIZE);
+          await tx.insert(penjualan_detail).values(detChunk);
+        }
+      }
     }
 
     // ─── 5. RECORD AUDIT LOG ─────────────────────────────────────────────────
     const totalLines = barangList.length + transaksiList.length;
-    const totalSuccess = masterInserted + masterUpdated + stokUpdated + transaksiInserted;
+    const totalSuccess = masterInserted + masterUpdated + stokUpdated + transaksiInserted + transaksiUpdated;
     const totalFailed = errors.length;
 
     const summaryJson = JSON.stringify({
@@ -1799,6 +2007,7 @@ export async function commitMigration(opts: MigrationCommitOptions): Promise<Mig
       master_skipped: masterSkipped,
       stok_updated: stokUpdated,
       transaksi_inserted: transaksiInserted,
+      transaksi_updated: transaksiUpdated,
       transaksi_skipped: transaksiSkipped,
       kategori_created: kategoriCreated,
       supplier_created: supplierCreated,
@@ -1838,15 +2047,21 @@ export async function commitMigration(opts: MigrationCommitOptions): Promise<Mig
 
   return {
     job_id,
-    status: errors.length === 0 ? "SUCCESS" : masterInserted + stokUpdated + transaksiInserted > 0 ? "PARTIAL" : "FAILED",
+    status:
+      errors.length === 0
+        ? "SUCCESS"
+        : masterInserted + masterUpdated + stokUpdated + transaksiInserted + transaksiUpdated > 0
+        ? "PARTIAL"
+        : "FAILED",
     total_baris: barangList.length + transaksiList.length,
-    berhasil: masterInserted + masterUpdated + stokUpdated + transaksiInserted,
+    berhasil: masterInserted + masterUpdated + stokUpdated + transaksiInserted + transaksiUpdated,
     gagal: errors.length,
     master_inserted: masterInserted,
     master_updated: masterUpdated,
     master_skipped: masterSkipped,
     stok_updated: stokUpdated,
     transaksi_inserted: transaksiInserted,
+    transaksi_updated: transaksiUpdated,
     transaksi_skipped: transaksiSkipped,
     kategori_created: kategoriCreated,
     supplier_created: supplierCreated,

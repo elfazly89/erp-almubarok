@@ -6,6 +6,7 @@ import { eq, desc, and, sql } from "drizzle-orm";
 import type { JWTPayload } from "../lib/auth/jwt";
 import {
   processUploadAndGeneratePreview,
+  getMigrationPreviewPage,
   commitMigration,
   cancelMigrationJob,
   rollbackMigration,
@@ -147,6 +148,38 @@ migrasiRoutes.post(
     }
   }
 );
+
+// ─── 1B. PREVIEW PAGINATION & SEARCH ──────────────────────────────────────────
+migrasiRoutes.get("/preview/:job_id", async (c) => {
+  const jobId = c.req.param("job_id");
+  if (!jobId) {
+    return c.json({ error: "Job ID tidak valid." }, 400);
+  }
+
+  const tabRaw = (c.req.query("tab") || "barang").toLowerCase();
+  const tab = (["barang", "stok", "transaksi"].includes(tabRaw) ? tabRaw : "barang") as
+    | "barang"
+    | "stok"
+    | "transaksi";
+  const page = parseInt(c.req.query("page") || "1", 10) || 1;
+  const limit = parseInt(c.req.query("limit") || "25", 10) || 25;
+  const search = c.req.query("search") || "";
+  const onlyZero = c.req.query("only_zero") === "true" || c.req.query("only_zero") === "1";
+
+  try {
+    const result = await getMigrationPreviewPage({
+      job_id: jobId,
+      tab,
+      page,
+      limit,
+      search,
+      only_zero: onlyZero,
+    });
+    return c.json({ success: true, data: result });
+  } catch (error: any) {
+    return c.json({ success: false, error: error.message || "Gagal memuat halaman pratinjau migrasi." }, 404);
+  }
+});
 
 // ─── 2. COMMIT MIGRATION ─────────────────────────────────────────────────────
 migrasiRoutes.post("/commit/:job_id", async (c) => {
