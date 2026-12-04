@@ -42,6 +42,7 @@ interface Invoice {
   jenis_pembayaran: string;
   jumlah_bayar: number;
   poin_didapat: number;
+  has_retur?: boolean;
 }
 
 const MULTI_BRANCH_JABATANS = [1, 2, 4, 8, 11];
@@ -795,11 +796,16 @@ export default function HistoryPage() {
                     <tr key={item.id_penjualan} className="hover:bg-surface-container-high/40 transition-colors">
                       <td className="px-5 py-2.5 text-on-surface-variant/60">{(page - 1) * limit + idx + 1}</td>
                       <td className="px-5 py-2.5 font-medium font-mono text-primary">
-                        <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-2 flex-wrap">
                           <span>{item.no_invoice}</span>
                           {item.no_invoice?.startsWith("MIG-") && (
                             <span className="px-1.5 py-0.5 rounded text-[9px] font-extrabold uppercase bg-purple-100 text-purple-700 dark:bg-purple-950 dark:text-purple-300 border border-purple-300 dark:border-purple-800 shrink-0">
                               Migrasi
+                            </span>
+                          )}
+                          {(item.has_retur || Number(item.total_akhir) < 0) && (
+                            <span className="px-1.5 py-0.5 rounded text-[9px] font-extrabold uppercase bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300 border border-amber-300 dark:border-amber-800 shrink-0">
+                              Retur
                             </span>
                           )}
                         </div>
@@ -822,7 +828,13 @@ export default function HistoryPage() {
                           {item.jenis_pembayaran}
                         </span>
                       </td>
-                      <td className="px-5 py-2.5 text-right font-bold text-on-surface">
+                      <td
+                        className={`px-5 py-2.5 text-right font-bold ${
+                          Number(item.total_akhir) < 0
+                            ? "text-rose-600 dark:text-rose-400"
+                            : "text-on-surface"
+                        }`}
+                      >
                         {formatRupiah(item.total_akhir)}
                       </td>
                       <td className="px-5 py-2.5 text-center">
@@ -899,15 +911,25 @@ export default function HistoryPage() {
 
                 {/* Items */}
                 <div className="space-y-2 border-b border-dashed border-gray-300 pb-3">
-                  {selectedInvoice.details.map((item: any) => (
-                    <div key={item.id} className="space-y-0.5">
-                      <span className="font-semibold">{item.nama_barang}</span>
-                      <div className="flex justify-between text-gray-600 text-[10px]">
-                        <span>{item.jumlah} x {formatRupiah(item.harga_jual)} / {item.satuan}</span>
-                        <span>{formatRupiah(item.subtotal)}</span>
+                  {selectedInvoice.details.map((item: any) => {
+                    const isReturDetail = Number(item.jumlah) < 0 || item.jenis_item === "RETUR";
+                    return (
+                      <div key={item.id} className="space-y-0.5">
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-semibold">{item.nama_barang}</span>
+                          {isReturDetail && (
+                            <span className="px-1 py-0.2 rounded text-[8px] font-bold uppercase bg-amber-100 text-amber-800 border border-amber-300">
+                              RETUR
+                            </span>
+                          )}
+                        </div>
+                        <div className={`flex justify-between text-[10px] ${isReturDetail ? "text-rose-700 font-semibold" : "text-gray-600"}`}>
+                          <span>{item.jumlah} x {formatRupiah(item.harga_jual)} / {item.satuan}</span>
+                          <span>{formatRupiah(item.subtotal)}</span>
+                        </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
 
                 {/* Calculations */}

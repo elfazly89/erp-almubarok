@@ -124,6 +124,8 @@ export interface MigrationPreviewData {
     total_item_detail: number;
     total_omset: number;
     total_transaksi_nol: number;
+    total_transaksi_retur: number;
+    total_nilai_retur: number;
     tanggal_terawal: string | null;
     tanggal_terakhir: string | null;
     metode_pembayaran: Record<string, number>;
@@ -405,9 +407,22 @@ export function sanitizeHpp(
  * agar tidak memicu overflow dan tidak merusak laporan tutup kasir.
  */
 export function sanitizeBayar(rawBayar: number, totalAkhir: number): number {
-  if (!Number.isFinite(rawBayar) || isNaN(rawBayar) || rawBayar < 0) return Math.max(0, Math.round(totalAkhir));
+  const roundedTotal = Math.round(totalAkhir);
+
+  // Kasus nota retur murni (pengembalian dana ke pelanggan, totalAkhir < 0)
+  if (roundedTotal < 0) {
+    const absTotal = Math.abs(roundedTotal);
+    if (!Number.isFinite(rawBayar) || isNaN(rawBayar) || rawBayar === 0) {
+      return -absTotal;
+    }
+    const absBayar = sanitizeBayar(Math.abs(rawBayar), absTotal);
+    // Pada pengembalian uang retur, batasi agar tidak melampaui nilai retur sah (cegah salah ketik nol berlebih)
+    return -Math.min(absBayar > 0 ? absBayar : absTotal, absTotal);
+  }
+
+  if (!Number.isFinite(rawBayar) || isNaN(rawBayar) || rawBayar < 0) return Math.max(0, roundedTotal);
   const roundedBayar = Math.round(rawBayar);
-  const safeTotal = Math.max(0, Math.round(totalAkhir));
+  const safeTotal = Math.max(0, roundedTotal);
 
   // Transaksi normal (<= 100 juta) atau transaksi grosir sah di mana nominal bayar proporsional dengan total nota
   if (
@@ -437,13 +452,58 @@ export function sanitizeBayar(rawBayar: number, totalAkhir: number): number {
 export function sanitizeTransaksiGrouped(tr: TransaksiGrouped): TransaksiGrouped {
   let calculatedSubtotal = 0;
   const cleanItems = (tr.items || []).map((it) => {
-    const qty = Math.max(1, clampSafeInt32(it.jumlah, 1, 100_000));
-    const isi = Math.max(1, clampSafeInt32(it.isi_satuan, 1, 100_000));
+    const rawQty = Number(it.jumlah) || 0;
     const rawTotal = Number(it.subtotal) || 0;
     const rawHarga = Number(it.harga_jual) || 0;
     const rawRata = Number(it.harga_rata) || 0;
     const rawDisc = Number(it.diskon) || 0;
+    const isi = Math.max(1, clampSafeInt32(Math.abs(Number(it.isi_satuan) || 1), 1, 100_000));
 
+    const isReturItem =
+      rawQty < 0 ||
+      it.jenis_item === "RETUR" ||
+      (rawTotal < 0 && rawQty !== 0);
+
+    if (isReturItem) {
+      const absQty = Math.max(1, clampSafeInt32(Math.abs(rawQty || 1), 1, 100_000));
+      const qty = -absQty;
+      const absRawTotal = Math.abs(rawTotal);
+      const validRefTotal = absRawTotal > 0 && absRawTotal <= 100_000_000 ? absRawTotal : undefined;
+      const expectedUnit = validRefTotal ? validRefTotal / absQty : undefined;
+
+      const cleanHarga = Math.round(sanitizeHpp(Math.abs(rawHarga), expectedUnit));
+      const cleanDisc = Math.round(sanitizeHpp(Math.abs(rawDisc), undefined, 50_000_000));
+
+      let absCleanTotal = absRawTotal;
+      if (absCleanTotal > 100_000_000 || !Number.isFinite(absCleanTotal) || absCleanTotal === 0) {
+        absCleanTotal = Math.max(0, Math.round(absQty * cleanHarga - cleanDisc));
+      } else {
+        absCleanTotal = Math.round(absCleanTotal);
+      }
+
+      const finalHarga =
+        cleanHarga > 50_000_000 && absCleanTotal <= 50_000_000
+          ? Math.round((absCleanTotal + cleanDisc) / absQty)
+          : cleanHarga;
+
+      const cleanRata = Math.round(sanitizeHpp(Math.abs(rawRata), finalHarga > 0 ? finalHarga : undefined, 50_000_000, isi));
+      const cleanTotal = -absCleanTotal;
+
+      calculatedSubtotal += cleanTotal;
+
+      return {
+        ...it,
+        jumlah: qty,
+        isi_satuan: isi,
+        harga_jual: finalHarga,
+        harga_rata: cleanRata,
+        diskon: cleanDisc,
+        subtotal: cleanTotal,
+        jenis_item: "RETUR",
+      };
+    }
+
+    const qty = Math.max(1, clampSafeInt32(rawQty, 1, 100_000));
     const validRefTotal = rawTotal > 0 && rawTotal <= 100_000_000 ? rawTotal : undefined;
     const expectedUnit = validRefTotal ? validRefTotal / qty : undefined;
 
@@ -477,7 +537,46 @@ export function sanitizeTransaksiGrouped(tr: TransaksiGrouped): TransaksiGrouped
     };
   });
 
+  const hasRetur = cleanItems.some((i) => i.jumlah < 0 || i.jenis_item === "RETUR");
   let subtotalHeader = Number(tr.subtotal) || 0;
+
+  if (hasRetur) {
+    if (!Number.isFinite(subtotalHeader) || Math.abs(subtotalHeader) > 100_000_000 || (subtotalHeader === 0 && calculatedSubtotal !== 0)) {
+      subtotalHeader = clampSafeInt32(calculatedSubtotal, 0, 500_000_000);
+    } else if (
+      cleanItems.every((i) => i.jumlah < 0) &&
+      calculatedSubtotal < 0 &&
+      subtotalHeader > 0 &&
+      Math.abs(subtotalHeader - Math.abs(calculatedSubtotal)) <= 1
+    ) {
+      subtotalHeader = -Math.round(subtotalHeader);
+    } else {
+      subtotalHeader = Math.round(subtotalHeader);
+    }
+
+    let potonganRp = Math.abs(Number(tr.diskon) || 0);
+    if (potonganRp > 100_000_000 || !Number.isFinite(potonganRp)) {
+      potonganRp = Math.round(sanitizeHpp(potonganRp, undefined, Math.abs(subtotalHeader) || 50_000_000));
+    } else {
+      potonganRp = Math.round(potonganRp);
+    }
+
+    const totalAkhir =
+      subtotalHeader < 0
+        ? Math.min(0, Math.round(subtotalHeader + potonganRp))
+        : Math.round(subtotalHeader - potonganRp);
+    const cleanBayar = sanitizeBayar(Number(tr.jumlah_bayar) || 0, totalAkhir);
+
+    return {
+      ...tr,
+      subtotal: Math.round(subtotalHeader),
+      diskon: Math.round(potonganRp),
+      total_akhir: totalAkhir,
+      jumlah_bayar: cleanBayar,
+      items: cleanItems,
+    };
+  }
+
   if (subtotalHeader > 100_000_000 && calculatedSubtotal > 0 && calculatedSubtotal <= 100_000_000) {
     subtotalHeader = calculatedSubtotal;
   } else if (subtotalHeader > 100_000_000) {
@@ -1132,22 +1231,66 @@ export function groupTransaksiRows(rawRows: Record<string, any>[]): TransaksiGro
     const detailItems = items.map((it) => {
       const nmbrg = (it["nmbrg"] || it["namabarang"] || "").toString().trim();
       const kdbrg = (it["kdbrg"] || it["kodebarang"] || it["barcode"] || "").toString().trim() || undefined;
-      const jumlah = parseIntSafe(it["jumlah"] || it["qty"] || 1);
+      const rawJumlah = parseIntSafe(it["jumlah"] || it["qty"] || 0);
       const sat = (it["sat"] || it["satuan"] || "PCS").toString().trim();
-      const isi = parseIntSafe(it["isi"] || 1) || 1;
-      const harga = Math.round(parseNumberSafe(it["harga"] || it["hargajual"] || 0));
-      const hbt = Math.round(parseNumberSafe(it["hbt"] || 0));
-      const disc = Math.round(parseNumberSafe(it["disc"] || it["diskon"] || 0));
-      const total = Math.round(parseNumberSafe(it["total"] || it["subtotal"] || (jumlah * harga - disc)));
+      const isi = Math.abs(parseIntSafe(it["isi"] || 1)) || 1;
+      const rawHarga = Math.round(parseNumberSafe(it["harga"] || it["hargajual"] || 0));
+      const hbt = Math.abs(Math.round(parseNumberSafe(it["hbt"] || 0)));
+      const rawDisc = Math.round(parseNumberSafe(it["disc"] || it["diskon"] || 0));
+
+      const rawTotalCell = it["total"] !== undefined && String(it["total"]).trim() !== ""
+        ? it["total"]
+        : it["subtotal"] !== undefined && String(it["subtotal"]).trim() !== ""
+        ? it["subtotal"]
+        : undefined;
+      const parsedTotal = rawTotalCell !== undefined ? Math.round(parseNumberSafe(rawTotalCell)) : null;
+
       const jasaRaw = (it["jasa"] || "").toString().trim().toUpperCase();
       const isJasa = jasaRaw === "1" || jasaRaw === "Y" || jasaRaw === "JASA";
+
+      const isReturItem =
+        rawJumlah < 0 ||
+        (parsedTotal !== null && parsedTotal < 0) ||
+        (rawHarga < 0 && rawJumlah !== 0);
+
+      if (isReturItem) {
+        const absQty = Math.abs(rawJumlah) > 0 ? Math.abs(rawJumlah) : 1;
+        const harga = Math.abs(rawHarga);
+        const disc = Math.abs(rawDisc);
+        const total =
+          parsedTotal !== null && parsedTotal < 0
+            ? parsedTotal
+            : parsedTotal !== null && parsedTotal > 0
+            ? -parsedTotal
+            : -(absQty * harga - disc);
+
+        calculatedSubtotal += total;
+
+        return {
+          kd_brg: kdbrg,
+          nama_barang: nmbrg || "Item Tanpa Nama",
+          jumlah: -absQty,
+          satuan: sat,
+          isi_satuan: isi,
+          harga_jual: harga,
+          harga_rata: hbt,
+          diskon: disc,
+          subtotal: total,
+          jenis_item: "RETUR",
+        };
+      }
+
+      const jumlah = rawJumlah > 0 ? rawJumlah : 1;
+      const harga = rawHarga;
+      const disc = rawDisc;
+      const total = parsedTotal !== null ? parsedTotal : jumlah * harga - disc;
 
       calculatedSubtotal += total;
 
       return {
         kd_brg: kdbrg,
         nama_barang: nmbrg || "Item Tanpa Nama",
-        jumlah: jumlah > 0 ? jumlah : 1,
+        jumlah,
         satuan: sat,
         isi_satuan: isi,
         harga_jual: harga,
@@ -1158,10 +1301,12 @@ export function groupTransaksiRows(rawRows: Record<string, any>[]): TransaksiGro
       };
     });
 
-    const subtotalHeader = Math.round(parseNumberSafe(first["subtotal"] || calculatedSubtotal));
+    const hasExplicitSub = first["subtotal"] !== undefined && String(first["subtotal"]).trim() !== "";
+    const subtotalHeader = hasExplicitSub ? Math.round(parseNumberSafe(first["subtotal"])) : calculatedSubtotal;
     const potonganRp = Math.round(parseNumberSafe(first["potonganrp"] || first["potongan"] || 0));
-    const totalAkhir = Math.max(0, subtotalHeader - potonganRp);
-    const bayar = Math.round(parseNumberSafe(first["bayar"] || totalAkhir));
+    const totalAkhir = subtotalHeader < 0 ? subtotalHeader + Math.abs(potonganRp) : subtotalHeader - potonganRp;
+    const hasExplicitBayar = first["bayar"] !== undefined && String(first["bayar"]).trim() !== "";
+    const bayar = hasExplicitBayar ? Math.round(parseNumberSafe(first["bayar"])) : totalAkhir;
 
     // Format invoice with MIG- prefix
     const cleanInvoice = noJual.toUpperCase().startsWith("MIG-") ? noJual.toUpperCase() : `MIG-${noJual}`;
@@ -1293,6 +1438,8 @@ export async function processUploadAndGeneratePreview(
   let totalOmset = 0;
   let totalItemDetail = 0;
   let zeroTotalCount = 0;
+  let returCount = 0;
+  let returNominal = 0;
   let minDate: string | null = null;
   let maxDate: string | null = null;
   const paymentMethods: Record<string, number> = {};
@@ -1301,7 +1448,16 @@ export async function processUploadAndGeneratePreview(
   transaksiList.forEach((t) => {
     totalOmset += t.total_akhir;
     totalItemDetail += t.items.length;
-    if (t.total_akhir <= 0) zeroTotalCount++;
+    const isReturNota =
+      t.total_akhir < 0 || t.items.some((it) => it.jumlah < 0 || it.jenis_item === "RETUR");
+    if (isReturNota) {
+      returCount++;
+      for (const it of t.items) {
+        if (it.subtotal < 0) returNominal += it.subtotal;
+      }
+    } else if (t.total_akhir === 0) {
+      zeroTotalCount++;
+    }
     paymentMethods[t.jenis_pembayaran] = (paymentMethods[t.jenis_pembayaran] || 0) + 1;
     if (t.nm_user) cashiers.add(t.nm_user);
     if (!minDate || t.tanggal_invoice < minDate) minDate = t.tanggal_invoice;
@@ -1354,6 +1510,11 @@ export async function processUploadAndGeneratePreview(
       `⚠️ PERHATIAN: Ditemukan ${zeroTotalCount.toLocaleString("id-ID")} transaksi dengan Total Akhir Rp 0. Periksa baris yang ditandai pada tabel Review & Validasi.`
     );
   }
+  if (returCount > 0) {
+    warnings.push(
+      `ℹ️ Terdeteksi ${returCount.toLocaleString("id-ID")} transaksi retur barang (total nilai retur -Rp ${Math.abs(Math.round(returNominal)).toLocaleString("id-ID")}) yang dicatat sebagai pengurang omset & HPP.`
+    );
+  }
 
   const jobId = crypto.randomUUID();
   const previewData: MigrationPreviewData = {
@@ -1384,6 +1545,8 @@ export async function processUploadAndGeneratePreview(
       total_item_detail: totalItemDetail,
       total_omset: totalOmset,
       total_transaksi_nol: zeroTotalCount,
+      total_transaksi_retur: returCount,
+      total_nilai_retur: Math.round(returNominal),
       tanggal_terawal: minDate,
       tanggal_terakhir: maxDate,
       metode_pembayaran: paymentMethods,
@@ -1422,6 +1585,7 @@ export interface PreviewPageOptions {
   limit: number;
   search?: string;
   only_zero?: boolean;
+  only_retur?: boolean;
 }
 
 export async function getMigrationPreviewPage(opts: PreviewPageOptions): Promise<{
@@ -1464,8 +1628,18 @@ export async function getMigrationPreviewPage(opts: PreviewPageOptions): Promise
       : stokOnly;
   } else {
     let list = cached.transaksiList;
-    if (opts.only_zero) {
-      list = list.filter((t) => Number(t.total_akhir) <= 0);
+    if (opts.only_retur) {
+      list = list.filter(
+        (t) =>
+          Number(t.total_akhir) < 0 ||
+          (t.items || []).some((it) => Number(it.jumlah) < 0 || it.jenis_item === "RETUR")
+      );
+    } else if (opts.only_zero) {
+      list = list.filter(
+        (t) =>
+          Number(t.total_akhir) === 0 &&
+          !(t.items || []).some((it) => Number(it.jumlah) < 0 || it.jenis_item === "RETUR")
+      );
     }
     filtered = term
       ? list.filter(

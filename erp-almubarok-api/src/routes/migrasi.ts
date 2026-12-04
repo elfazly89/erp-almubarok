@@ -165,6 +165,7 @@ migrasiRoutes.get("/preview/:job_id", async (c) => {
   const limit = parseInt(c.req.query("limit") || "25", 10) || 25;
   const search = c.req.query("search") || "";
   const onlyZero = c.req.query("only_zero") === "true" || c.req.query("only_zero") === "1";
+  const onlyRetur = c.req.query("only_retur") === "true" || c.req.query("only_retur") === "1";
 
   try {
     const result = await getMigrationPreviewPage({
@@ -174,6 +175,7 @@ migrasiRoutes.get("/preview/:job_id", async (c) => {
       limit,
       search,
       only_zero: onlyZero,
+      only_retur: onlyRetur,
     });
     return c.json({ success: true, data: result });
   } catch (error: any) {

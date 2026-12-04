@@ -292,6 +292,11 @@ penjualanRoutes.get("/", async (c) => {
       jumlah_bayar: penjualan.jumlah_bayar,
       poin_didapat: penjualan.poin_didapat,
       created_at: penjualan.created_at,
+      has_retur: sql<boolean>`(${penjualan.total_akhir} < 0 OR EXISTS (
+        SELECT 1 FROM penjualan_detail pd
+        WHERE pd.id_penjualan = ${penjualan.id_penjualan}
+          AND (pd.jumlah < 0 OR pd.jenis_item = 'RETUR')
+      ))`,
     })
     .from(penjualan)
     .leftJoin(users, eq(penjualan.id_user, users.id))

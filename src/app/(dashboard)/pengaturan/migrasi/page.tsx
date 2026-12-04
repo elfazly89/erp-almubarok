@@ -73,6 +73,8 @@ interface PreviewData {
     total_item_detail: number;
     total_omset: number;
     total_transaksi_nol?: number;
+    total_transaksi_retur?: number;
+    total_nilai_retur?: number;
     tanggal_terawal: string | null;
     tanggal_terakhir: string | null;
     metode_pembayaran: Record<string, number>;
@@ -165,6 +167,7 @@ export default function MigrasiDataPage() {
   const [previewTotalPages, setPreviewTotalPages] = useState(1);
   const [loadingPreviewPage, setLoadingPreviewPage] = useState(false);
   const [onlyZeroFilter, setOnlyZeroFilter] = useState(false);
+  const [onlyReturFilter, setOnlyReturFilter] = useState(false);
 
   // Options State
   const [importMaster, setImportMaster] = useState(true);
@@ -332,6 +335,7 @@ export default function MigrasiDataPage() {
         setPreviewSearch("");
         setDebouncedPreviewSearch("");
         setOnlyZeroFilter(false);
+        setOnlyReturFilter(false);
 
         // Smart preset for options based on detected type
         if (data.tipe_terdeteksi === "TRANSAKSI") {
@@ -487,6 +491,7 @@ export default function MigrasiDataPage() {
     setPreviewTotal(0);
     setPreviewTotalPages(1);
     setOnlyZeroFilter(false);
+    setOnlyReturFilter(false);
     setCommitResult(null);
     setTerminalLogs([]);
     setCommitProgress(0);
@@ -561,7 +566,9 @@ export default function MigrasiDataPage() {
       if (debouncedPreviewSearch.trim()) {
         params.set("search", debouncedPreviewSearch.trim());
       }
-      if (previewSubTab === "transaksi" && onlyZeroFilter) {
+      if (previewSubTab === "transaksi" && onlyReturFilter) {
+        params.set("only_retur", "true");
+      } else if (previewSubTab === "transaksi" && onlyZeroFilter) {
         params.set("only_zero", "true");
       }
       const res = await fetch(`/api/migrasi/preview/${preview.job_id}?${params.toString()}`);
@@ -576,7 +583,7 @@ export default function MigrasiDataPage() {
     } finally {
       setLoadingPreviewPage(false);
     }
-  }, [step, preview?.job_id, previewSubTab, previewPage, previewLimit, debouncedPreviewSearch, onlyZeroFilter]);
+  }, [step, preview?.job_id, previewSubTab, previewPage, previewLimit, debouncedPreviewSearch, onlyZeroFilter, onlyReturFilter]);
 
   useEffect(() => {
     fetchPreviewPage();
@@ -1144,6 +1151,42 @@ export default function MigrasiDataPage() {
                   </div>
                 </div>
 
+                {/* Retur Transaction Info Banner */}
+                {(preview.transaksi_historis.total_transaksi_retur || 0) > 0 && (
+                  <div className="p-3.5 rounded-2xl bg-amber-500/10 border border-amber-500/30 text-on-surface text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="flex items-start gap-2.5">
+                      <RotateCcw className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                      <div>
+                        <div className="font-bold text-amber-700 dark:text-amber-400">
+                          Terdeteksi {(preview.transaksi_historis.total_transaksi_retur || 0).toLocaleString("id-ID")} Transaksi Retur Barang (-Rp {Math.abs(preview.transaksi_historis.total_nilai_retur || 0).toLocaleString("id-ID")})
+                        </div>
+                        <p className="text-[11px] text-on-surface-variant mt-0.5">
+                          Nilai minus retur telah dipertahankan dan akan dicatat akurat sebagai pengurang omset & HPP.
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPreviewSubTab("transaksi");
+                        setOnlyZeroFilter(false);
+                        setOnlyReturFilter((prev) => (previewSubTab === "transaksi" ? !prev : true));
+                        setPreviewPage(1);
+                      }}
+                      className={cn(
+                        "px-3 py-1.5 rounded-xl text-[11px] font-bold border transition-all shrink-0 cursor-pointer",
+                        previewSubTab === "transaksi" && onlyReturFilter
+                          ? "bg-amber-600 text-white border-amber-600"
+                          : "bg-surface border-amber-500/40 text-amber-700 dark:text-amber-400 hover:bg-amber-500/10"
+                      )}
+                    >
+                      {previewSubTab === "transaksi" && onlyReturFilter
+                        ? "Tampilkan Semua Transaksi"
+                        : `Lihat ${(preview.transaksi_historis.total_transaksi_retur || 0).toLocaleString("id-ID")} Nota Retur`}
+                    </button>
+                  </div>
+                )}
+
                 {/* Zero-Total Transaction Notification Banner */}
                 {(preview.transaksi_historis.total_transaksi_nol || 0) > 0 && (
                   <div className="p-3.5 rounded-2xl bg-rose-500/10 border border-rose-500/30 text-on-surface text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -1162,6 +1205,7 @@ export default function MigrasiDataPage() {
                       type="button"
                       onClick={() => {
                         setPreviewSubTab("transaksi");
+                        setOnlyReturFilter(false);
                         setOnlyZeroFilter((prev) => (previewSubTab === "transaksi" ? !prev : true));
                         setPreviewPage(1);
                       }}
@@ -1201,6 +1245,7 @@ export default function MigrasiDataPage() {
                         setPreviewSearch("");
                         setDebouncedPreviewSearch("");
                         setOnlyZeroFilter(false);
+                        setOnlyReturFilter(false);
                         setPreviewPage(1);
                       }}
                       className={cn(
@@ -1218,6 +1263,7 @@ export default function MigrasiDataPage() {
                         setPreviewSearch("");
                         setDebouncedPreviewSearch("");
                         setOnlyZeroFilter(false);
+                        setOnlyReturFilter(false);
                         setPreviewPage(1);
                       }}
                       className={cn(
@@ -1247,11 +1293,32 @@ export default function MigrasiDataPage() {
                     </button>
                   </div>
 
-                  <div className="flex items-center gap-2 w-full sm:w-auto">
+                  <div className="flex items-center gap-2 w-full sm:w-auto flex-wrap">
+                    {previewSubTab === "transaksi" && (preview.transaksi_historis.total_transaksi_retur || 0) > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOnlyZeroFilter(false);
+                          setOnlyReturFilter((v) => !v);
+                          setPreviewPage(1);
+                        }}
+                        className={cn(
+                          "px-2.5 py-1.5 rounded-xl text-[11px] font-bold border flex items-center gap-1.5 transition-all shrink-0 cursor-pointer",
+                          onlyReturFilter
+                            ? "bg-amber-600 text-white border-amber-600 shadow-xs"
+                            : "bg-amber-500/10 text-amber-700 dark:text-amber-400 border-amber-500/30 hover:bg-amber-500/20"
+                        )}
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        Retur ({(preview.transaksi_historis.total_transaksi_retur || 0).toLocaleString("id-ID")})
+                      </button>
+                    )}
+
                     {previewSubTab === "transaksi" && (preview.transaksi_historis.total_transaksi_nol || 0) > 0 && (
                       <button
                         type="button"
                         onClick={() => {
+                          setOnlyReturFilter(false);
                           setOnlyZeroFilter((v) => !v);
                           setPreviewPage(1);
                         }}
@@ -1408,16 +1475,37 @@ export default function MigrasiDataPage() {
                             </tr>
                           ) : (
                             previewItems.map((t: any, i: number) => {
-                              const isZero = Number(t.total_akhir) <= 0;
+                              const totalVal = Number(t.total_akhir) || 0;
+                              const isRetur =
+                                totalVal < 0 ||
+                                (t.items || []).some((it: any) => Number(it.jumlah) < 0 || it.jenis_item === "RETUR");
+                              const isZero = !isRetur && totalVal === 0;
+                              const formattedTotal =
+                                totalVal < 0
+                                  ? `-Rp ${Math.abs(totalVal).toLocaleString("id-ID")}`
+                                  : `Rp ${totalVal.toLocaleString("id-ID")}`;
                               return (
                                 <tr
                                   key={`${t.no_invoice}-${i}`}
                                   className={cn(
                                     "transition-colors",
-                                    isZero ? "bg-rose-500/8 hover:bg-rose-500/15" : "hover:bg-surface-container-high/30"
+                                    isZero
+                                      ? "bg-rose-500/8 hover:bg-rose-500/15"
+                                      : isRetur
+                                      ? "bg-amber-500/8 hover:bg-amber-500/15"
+                                      : "hover:bg-surface-container-high/30"
                                   )}
                                 >
-                                  <td className="p-2.5 font-mono font-bold text-primary">{t.no_invoice}</td>
+                                  <td className="p-2.5 font-mono font-bold text-primary">
+                                    <div className="flex items-center gap-1.5 flex-wrap">
+                                      <span>{t.no_invoice}</span>
+                                      {isRetur && (
+                                        <span className="px-1.5 py-0.5 rounded text-[9px] font-extrabold uppercase bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30">
+                                          Retur
+                                        </span>
+                                      )}
+                                    </div>
+                                  </td>
                                   <td className="p-2.5 font-mono text-on-surface-variant">{t.tanggal_invoice} {t.jam_invoice}</td>
                                   <td className="p-2.5 text-on-surface font-medium">{t.nama_pelanggan}</td>
                                   <td className="p-2.5 text-on-surface-variant">{t.nm_user || "-"}</td>
@@ -1431,8 +1519,10 @@ export default function MigrasiDataPage() {
                                       <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-600 dark:text-rose-400 border border-rose-500/30 text-[11px]">
                                         <AlertTriangle className="w-3 h-3" /> Rp 0
                                       </span>
+                                    ) : totalVal < 0 ? (
+                                      <span className="text-rose-600 dark:text-rose-400">{formattedTotal}</span>
                                     ) : (
-                                      <span className="text-on-surface">Rp {t.total_akhir?.toLocaleString()}</span>
+                                      <span className="text-on-surface">{formattedTotal}</span>
                                     )}
                                   </td>
                                   <td className="p-2.5 text-center font-mono">{t.items?.length || 0}</td>
