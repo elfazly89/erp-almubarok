@@ -102,16 +102,18 @@ interface MigrationLogItem {
 }
 
 // Helper membaca response HTTP secara aman tanpa crash jika server/proxy mengembalikan plain text/HTML
-async function parseJsonResponseSafe(res: Response): Promise<{ ok: boolean; data?: any; error?: string; message?: string }> {
+async function parseJsonResponseSafe(res: Response): Promise<{ ok: boolean; status: number; data?: any; pagination?: any; error?: string; message?: string }> {
   if (res.status === 413) {
     return {
       ok: false,
+      status: res.status,
       error: "Ukuran berkas melebihi batas kapasitas server (Maksimal 100 MB).",
     };
   }
   if (res.status === 504 || res.status === 502) {
     return {
       ok: false,
+      status: res.status,
       error: `Server mengalami timeout (${res.status}). Berkas sedang diproses atau ukuran data memerlukan waktu lebih lama.`,
     };
   }
@@ -121,7 +123,9 @@ async function parseJsonResponseSafe(res: Response): Promise<{ ok: boolean; data
     const json = JSON.parse(text);
     return {
       ok: res.ok && json.success !== false,
+      status: res.status,
       data: json.data,
+      pagination: json.pagination,
       error: json.error || (!res.ok ? (json.message || text) : undefined),
       message: json.message,
     };
@@ -130,6 +134,7 @@ async function parseJsonResponseSafe(res: Response): Promise<{ ok: boolean; data
     if (cleanErr.length > 250) cleanErr = cleanErr.substring(0, 250) + "...";
     return {
       ok: false,
+      status: res.status,
       error: cleanErr || `HTTP ${res.status} (${res.statusText || "Internal Server Error"})`,
     };
   }
@@ -185,6 +190,11 @@ export default function MigrasiDataPage() {
   const [logs, setLogs] = useState<MigrationLogItem[]>([]);
   const [loadingLogs, setLoadingLogs] = useState(false);
   const [logSearch, setLogSearch] = useState("");
+  const [debouncedLogSearch, setDebouncedLogSearch] = useState("");
+  const [logPage, setLogPage] = useState(1);
+  const [logLimit, setLogLimit] = useState(25);
+  const [logTotal, setLogTotal] = useState(0);
+  const [logTotalPages, setLogTotalPages] = useState(1);
   const [selectedLogDetail, setSelectedLogDetail] = useState<MigrationLogItem | null>(null);
   const [logFilterCabang, setLogFilterCabang] = useState<string>("all");
   const [logToRollback, setLogToRollback] = useState<MigrationLogItem | null>(null);
@@ -193,36 +203,19 @@ export default function MigrasiDataPage() {
   // Toast State
   const [toast, setToast] = useState<{ message: string; type: "success" | "error" | "warning" } | null>(null);
 
-  const showToast = (message: string, type: "success" | "error" | "warning" = "success") => {
+  const showToast = useCallback((message: string, type: "success" | "error" | "warning" = "success") => {
     setToast({ message, type });
     setTimeout(() => setToast(null), type === "success" ? 4000 : 6000);
-  };
+  }, []);
 
-  const handleExecuteRollback = async () => {
-    if (!logToRollback) return;
-    if (!can_create) {
-      showToast("Role Anda tidak memiliki izin 'Tambah' untuk membatalkan migrasi data.", "error");
-      return;
-    }
-    setRollingBack(true);
-    try {
-      const res = await fetch(`/api/migrasi/rollback/${logToRollback.id}`, {
-        method: "POST",
-      });
-      const parsed = await parseJsonResponseSafe(res);
-      if (parsed.ok) {
-        showToast(parsed.message || "Migrasi data berhasil dibatalkan.", "success");
-        setLogToRollback(null);
-        fetchLogs();
-      } else {
-        showToast(parsed.error || "Gagal membatalkan migrasi data.", "error");
-      }
-    } catch (err: any) {
-      showToast(err.message || "Terjadi kesalahan jaringan saat membatalkan migrasi.", "error");
-    } finally {
-      setRollingBack(false);
-    }
-  };
+  // Debounce pencarian Riwayat Log agar server-side search efisien
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedLogSearch(logSearch);
+      setLogPage(1);
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [logSearch]);
 
   // 1. Fetch Cabang list
   useEffect(() => {
@@ -242,22 +235,68 @@ export default function MigrasiDataPage() {
     }
   };
 
-  // 2. Fetch Logs
-  const fetchLogs = async () => {
+  // 2. Fetch Logs (Server-side Pagination & Search)
+  const fetchLogs = useCallback(async () => {
     setLoadingLogs(true);
     try {
-      const url = logFilterCabang && logFilterCabang !== "all"
-        ? `/api/migrasi/log?id_cabang=${logFilterCabang}`
-        : `/api/migrasi/log`;
-      const res = await fetch(url);
-      if (res.ok) {
-        const json = await res.json();
-        setLogs(json.data || []);
+      const params = new URLSearchParams({
+        page: String(logPage),
+        limit: String(logLimit),
+      });
+      if (logFilterCabang && logFilterCabang !== "all") {
+        params.set("id_cabang", logFilterCabang);
       }
-    } catch (err) {
+      if (debouncedLogSearch.trim()) {
+        params.set("search", debouncedLogSearch.trim());
+      }
+      const res = await fetch(`/api/migrasi/log?${params.toString()}`);
+      const parsed = await parseJsonResponseSafe(res);
+      if (parsed.ok) {
+        const items = parsed.data || [];
+        setLogs(items);
+        setLogTotal(Number(parsed.pagination?.total ?? items.length));
+        setLogTotalPages(Math.max(1, Number(parsed.pagination?.totalPages || 1)));
+      } else {
+        showToast(parsed.error || "Gagal mengambil riwayat log migrasi.", "error");
+      }
+    } catch (err: any) {
       console.error("Gagal mengambil log migrasi:", err);
+      showToast(err?.message || "Terjadi kesalahan jaringan saat mengambil log migrasi.", "error");
     } finally {
       setLoadingLogs(false);
+    }
+  }, [logPage, logLimit, logFilterCabang, debouncedLogSearch, showToast]);
+
+  const handleExecuteRollback = async () => {
+    if (!logToRollback || rollingBack) return;
+    if (!can_create) {
+      showToast("Role Anda tidak memiliki izin 'Tambah' untuk membatalkan migrasi data.", "error");
+      return;
+    }
+    const targetId = logToRollback.id;
+    setRollingBack(true);
+    try {
+      const res = await fetch(`/api/migrasi/rollback/${targetId}`, {
+        method: "POST",
+      });
+      const parsed = await parseJsonResponseSafe(res);
+      if (parsed.ok) {
+        showToast(parsed.message || "Migrasi data berhasil dibatalkan.", "success");
+        setLogToRollback(null);
+        setSelectedLogDetail((prev) => (prev?.id === targetId ? null : prev));
+        fetchLogs();
+      } else {
+        showToast(parsed.error || "Gagal membatalkan migrasi data.", "error");
+        if (parsed.status === 409 || parsed.status === 404) {
+          setLogToRollback(null);
+          setSelectedLogDetail((prev) => (prev?.id === targetId ? null : prev));
+          fetchLogs();
+        }
+      }
+    } catch (err: any) {
+      showToast(err.message || "Terjadi kesalahan jaringan saat membatalkan migrasi.", "error");
+    } finally {
+      setRollingBack(false);
     }
   };
 
@@ -265,7 +304,7 @@ export default function MigrasiDataPage() {
     if (activeTab === "logs") {
       fetchLogs();
     }
-  }, [activeTab, logFilterCabang]);
+  }, [activeTab, fetchLogs]);
 
   // Handle Drag & Drop
   const handleDragOver = (e: React.DragEvent) => {
@@ -596,19 +635,6 @@ export default function MigrasiDataPage() {
     if (previewSubTab === "stok") return preview.stok_cabang.total_item;
     return preview.transaksi_historis.total_transaksi;
   }, [preview, previewSubTab]);
-
-  // Filtered Logs
-  const filteredLogs = useMemo(() => {
-    if (!logSearch.trim()) return logs;
-    const term = logSearch.toLowerCase().trim();
-    return logs.filter(
-      (l) =>
-        l.nama_file?.toLowerCase().includes(term) ||
-        l.nama_cabang?.toLowerCase().includes(term) ||
-        l.nama_user?.toLowerCase().includes(term) ||
-        l.status?.toLowerCase().includes(term)
-    );
-  }, [logs, logSearch]);
 
   // Permission Guard
   if (!permissionsLoading && !can_read) {
@@ -1904,7 +1930,10 @@ export default function MigrasiDataPage() {
 
               <select
                 value={logFilterCabang}
-                onChange={(e) => setLogFilterCabang(e.target.value)}
+                onChange={(e) => {
+                  setLogFilterCabang(e.target.value);
+                  setLogPage(1);
+                }}
                 className="bg-surface-container-low border border-outline-variant text-on-surface rounded-xl px-3 py-1.5 text-xs focus:outline-none shrink-0"
               >
                 <option value="all">Semua Cabang</option>
@@ -1950,15 +1979,17 @@ export default function MigrasiDataPage() {
                         Memuat riwayat migrasi...
                       </td>
                     </tr>
-                  ) : filteredLogs.length === 0 ? (
+                  ) : logs.length === 0 ? (
                     <tr>
                       <td colSpan={8} className="p-12 text-center text-on-surface-variant">
                         <FolderOpen className="w-8 h-8 mx-auto mb-2 opacity-40 text-on-surface-variant" />
-                        Belum ada riwayat migrasi data yang tercatat.
+                        {debouncedLogSearch.trim()
+                          ? "Tidak ada riwayat migrasi yang cocok dengan kata kunci pencarian."
+                          : "Belum ada riwayat migrasi data yang tercatat."}
                       </td>
                     </tr>
                   ) : (
-                    filteredLogs.map((log) => (
+                    logs.map((log) => (
                       <tr key={log.id} className="hover:bg-surface-container-high/30 transition-colors">
                         <td className="p-3 font-mono text-on-surface-variant">
                           {log.created_at ? log.created_at.substring(0, 19).replace("T", " ") : "-"}
@@ -2022,6 +2053,19 @@ export default function MigrasiDataPage() {
                 </tbody>
               </table>
             </div>
+            <TablePagination
+              page={logPage}
+              limit={logLimit}
+              total={logTotal}
+              totalPages={logTotalPages}
+              onPageChange={(p) => setLogPage(p)}
+              onLimitChange={(l) => {
+                setLogLimit(l);
+                setLogPage(1);
+              }}
+              isLoading={loadingLogs}
+              pageSizeOptions={[20, 25, 50, 100]}
+            />
           </div>
         </div>
       )}
@@ -2210,6 +2254,62 @@ export default function MigrasiDataPage() {
                 </div>
               )}
 
+              {selectedLogDetail.status === "ROLLED_BACK" && (
+                <div className="p-4 rounded-xl border border-rose-500/30 bg-rose-500/5 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-rose-700 dark:text-rose-300 text-xs flex items-center gap-1.5">
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>Informasi Pembatalan (Rollback):</span>
+                    </span>
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-zinc-500/15 text-on-surface-variant border border-outline-variant/40">
+                      {selectedLogDetail.summary?.scoped ? "Per Berkas (Scoped)" : "Migrasi Lama"}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2 text-on-surface-variant text-[11px]">
+                    <div>
+                      • Waktu Dibatalkan:{" "}
+                      <strong className="text-on-surface font-mono">
+                        {selectedLogDetail.summary?.rolled_back_at
+                          ? String(selectedLogDetail.summary.rolled_back_at).substring(0, 19).replace("T", " ")
+                          : "-"}
+                      </strong>
+                    </div>
+                    <div>
+                      • Nota Dihapus:{" "}
+                      <strong className="text-on-surface">
+                        {(selectedLogDetail.summary?.transaksi_deleted ?? 0).toLocaleString()}
+                      </strong>
+                    </div>
+                    <div>
+                      • Kartu Stok Dihapus:{" "}
+                      <strong className="text-on-surface">
+                        {(selectedLogDetail.summary?.stok_ledger_deleted ?? 0).toLocaleString()}
+                      </strong>
+                    </div>
+                    <div>
+                      • Stok Di-reset ke 0:{" "}
+                      <strong className="text-on-surface">
+                        {(selectedLogDetail.summary?.stok_reset ?? 0).toLocaleString()}
+                      </strong>
+                    </div>
+                    {typeof selectedLogDetail.summary?.sibling_logs_rolled_back === "number" &&
+                      selectedLogDetail.summary.sibling_logs_rolled_back > 0 && (
+                        <div className="col-span-2">
+                          • Log Lama Saudara Dibatalkan:{" "}
+                          <strong className="text-on-surface">
+                            {selectedLogDetail.summary.sibling_logs_rolled_back} log
+                          </strong>
+                        </div>
+                      )}
+                  </div>
+                  {selectedLogDetail.summary?.rolled_back_reason && (
+                    <p className="text-[11px] text-rose-700 dark:text-rose-300 bg-rose-500/10 rounded-lg p-2.5 leading-relaxed">
+                      {selectedLogDetail.summary.rolled_back_reason}
+                    </p>
+                  )}
+                </div>
+              )}
+
               {selectedLogDetail.detail_error && (
                 <div className="p-4 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-600 dark:text-rose-400 space-y-1">
                   <span className="font-bold block text-xs">Catatan Galat:</span>
@@ -2327,6 +2427,7 @@ export default function MigrasiDataPage() {
                   <ul className="list-disc list-inside space-y-1 text-[11px] leading-relaxed text-on-surface-variant">
                     <li>Log ini dibuat sebelum fitur pelacakan per berkas (<code className="font-mono">id_migrasi</code>), sehingga seluruh nota migrasi lama tanpa penanda berkas pada cabang ini akan ikut dihapus.</li>
                     <li>Riwayat mutasi saldo awal lama di <strong className="text-on-surface">Kartu Stok</strong> cabang ini akan ditarik dan stok fisik lama di-reset ke <strong className="text-on-surface">0</strong>.</li>
+                    <li>Seluruh log migrasi lama aktif lainnya pada cabang ini juga otomatis ditandai <strong className="text-on-surface">DIBATALKAN</strong> agar status riwayat tetap sinkron.</li>
                     <li>Data dari unggahan baru (yang sudah terhubung per berkas) dan <strong className="text-emerald-600 dark:text-emerald-400">Master Katalog Barang pusat tetap aman</strong>.</li>
                   </ul>
                 )}

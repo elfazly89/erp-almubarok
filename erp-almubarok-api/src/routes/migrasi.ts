@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { db } from "../lib/db";
 import { migrasi_log, cabang, users, role_menu_sub, menu_sub } from "../lib/db/schema";
-import { eq, desc, and, sql } from "drizzle-orm";
+import { eq, desc, and, or, sql } from "drizzle-orm";
 import type { JWTPayload } from "../lib/auth/jwt";
 import {
   processUploadAndGeneratePreview,
@@ -10,6 +10,8 @@ import {
   commitMigration,
   cancelMigrationJob,
   rollbackMigration,
+  MigrationError,
+  safeJsonParse,
 } from "../services/migrasi.service";
 
 export const migrasiRoutes = new Hono<{
@@ -241,61 +243,84 @@ migrasiRoutes.delete("/cancel/:job_id", (c) => {
 
 // ─── 4. RIWAYAT LOG MIGRASI ──────────────────────────────────────────────────
 migrasiRoutes.get("/log", async (c) => {
-  const queryCabang = c.req.query("id_cabang");
-  const pageParam = parseInt(c.req.query("page") || "1") || 1;
-  const limitParam = parseInt(c.req.query("limit") || "20") || 20;
+  try {
+    const queryCabang = c.req.query("id_cabang");
+    const search = (c.req.query("search") || "").trim();
+    const pageParam = Math.max(1, parseInt(c.req.query("page") || "1") || 1);
+    const limitParam = Math.min(250, Math.max(1, parseInt(c.req.query("limit") || "20") || 20));
 
-  const conditions = [];
-  if (queryCabang && queryCabang !== "all") {
-    conditions.push(eq(migrasi_log.id_cabang, parseInt(queryCabang)));
+    const conditions = [];
+    if (queryCabang && queryCabang !== "all") {
+      const idCabang = parseInt(queryCabang);
+      if (!isNaN(idCabang) && idCabang > 0) {
+        conditions.push(eq(migrasi_log.id_cabang, idCabang));
+      }
+    }
+
+    if (search) {
+      const pattern = `%${search}%`;
+      const searchCond = or(
+        sql`${migrasi_log.nama_file} ILIKE ${pattern}`,
+        sql`${cabang.nama_cabang} ILIKE ${pattern}`,
+        sql`${users.nama_user} ILIKE ${pattern}`,
+        sql`${migrasi_log.status} ILIKE ${pattern}`,
+        ...(search.toLowerCase().includes("batal") ? [eq(migrasi_log.status, "ROLLED_BACK")] : [])
+      );
+      if (searchCond) conditions.push(searchCond);
+    }
+
+    const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
+    const offset = (pageParam - 1) * limitParam;
+
+    const [countRes] = await db
+      .select({ count: sql<number>`count(*)` })
+      .from(migrasi_log)
+      .leftJoin(cabang, eq(migrasi_log.id_cabang, cabang.id_cabang))
+      .leftJoin(users, eq(migrasi_log.id_user, users.id))
+      .where(whereClause);
+
+    const total = Number(countRes?.count || 0);
+
+    const list = await db
+      .select({
+        id: migrasi_log.id,
+        id_cabang: migrasi_log.id_cabang,
+        nama_cabang: cabang.nama_cabang,
+        id_user: migrasi_log.id_user,
+        nama_user: users.nama_user,
+        nama_file: migrasi_log.nama_file,
+        tipe_migrasi: migrasi_log.tipe_migrasi,
+        total_baris: migrasi_log.total_baris,
+        berhasil: migrasi_log.berhasil,
+        gagal: migrasi_log.gagal,
+        detail_summary: migrasi_log.detail_summary,
+        status: migrasi_log.status,
+        created_at: migrasi_log.created_at,
+      })
+      .from(migrasi_log)
+      .leftJoin(cabang, eq(migrasi_log.id_cabang, cabang.id_cabang))
+      .leftJoin(users, eq(migrasi_log.id_user, users.id))
+      .where(whereClause)
+      .orderBy(desc(migrasi_log.id))
+      .limit(limitParam)
+      .offset(offset);
+
+    return c.json({
+      data: list.map((item) => ({
+        ...item,
+        summary: safeJsonParse(item.detail_summary, null),
+      })),
+      pagination: {
+        total,
+        page: pageParam,
+        limit: limitParam,
+        totalPages: Math.max(1, Math.ceil(total / limitParam)),
+      },
+    });
+  } catch (error: any) {
+    console.error("Error fetching migration logs:", error);
+    return c.json({ error: error.message || "Gagal mengambil riwayat log migrasi." }, 500);
   }
-
-  const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
-  const offset = (pageParam - 1) * limitParam;
-
-  const [countRes] = await db
-    .select({ count: sql<number>`count(*)` })
-    .from(migrasi_log)
-    .where(whereClause);
-
-  const total = Number(countRes?.count || 0);
-
-  const list = await db
-    .select({
-      id: migrasi_log.id,
-      id_cabang: migrasi_log.id_cabang,
-      nama_cabang: cabang.nama_cabang,
-      id_user: migrasi_log.id_user,
-      nama_user: users.nama_user,
-      nama_file: migrasi_log.nama_file,
-      tipe_migrasi: migrasi_log.tipe_migrasi,
-      total_baris: migrasi_log.total_baris,
-      berhasil: migrasi_log.berhasil,
-      gagal: migrasi_log.gagal,
-      detail_summary: migrasi_log.detail_summary,
-      status: migrasi_log.status,
-      created_at: migrasi_log.created_at,
-    })
-    .from(migrasi_log)
-    .leftJoin(cabang, eq(migrasi_log.id_cabang, cabang.id_cabang))
-    .leftJoin(users, eq(migrasi_log.id_user, users.id))
-    .where(whereClause)
-    .orderBy(desc(migrasi_log.id))
-    .limit(limitParam)
-    .offset(offset);
-
-  return c.json({
-    data: list.map((item) => ({
-      ...item,
-      summary: item.detail_summary ? JSON.parse(item.detail_summary) : null,
-    })),
-    pagination: {
-      total,
-      page: pageParam,
-      limit: limitParam,
-      totalPages: Math.ceil(total / limitParam),
-    },
-  });
 });
 
 // ─── 5. DETAIL LOG MIGRASI ───────────────────────────────────────────────────
@@ -305,40 +330,45 @@ migrasiRoutes.get("/log/:id", async (c) => {
     return c.json({ error: "ID Log tidak valid." }, 400);
   }
 
-  const [log] = await db
-    .select({
-      id: migrasi_log.id,
-      id_cabang: migrasi_log.id_cabang,
-      nama_cabang: cabang.nama_cabang,
-      id_user: migrasi_log.id_user,
-      nama_user: users.nama_user,
-      nama_file: migrasi_log.nama_file,
-      tipe_migrasi: migrasi_log.tipe_migrasi,
-      total_baris: migrasi_log.total_baris,
-      berhasil: migrasi_log.berhasil,
-      gagal: migrasi_log.gagal,
-      detail_error: migrasi_log.detail_error,
-      detail_summary: migrasi_log.detail_summary,
-      status: migrasi_log.status,
-      created_at: migrasi_log.created_at,
-    })
-    .from(migrasi_log)
-    .leftJoin(cabang, eq(migrasi_log.id_cabang, cabang.id_cabang))
-    .leftJoin(users, eq(migrasi_log.id_user, users.id))
-    .where(eq(migrasi_log.id, id))
-    .limit(1);
+  try {
+    const [log] = await db
+      .select({
+        id: migrasi_log.id,
+        id_cabang: migrasi_log.id_cabang,
+        nama_cabang: cabang.nama_cabang,
+        id_user: migrasi_log.id_user,
+        nama_user: users.nama_user,
+        nama_file: migrasi_log.nama_file,
+        tipe_migrasi: migrasi_log.tipe_migrasi,
+        total_baris: migrasi_log.total_baris,
+        berhasil: migrasi_log.berhasil,
+        gagal: migrasi_log.gagal,
+        detail_error: migrasi_log.detail_error,
+        detail_summary: migrasi_log.detail_summary,
+        status: migrasi_log.status,
+        created_at: migrasi_log.created_at,
+      })
+      .from(migrasi_log)
+      .leftJoin(cabang, eq(migrasi_log.id_cabang, cabang.id_cabang))
+      .leftJoin(users, eq(migrasi_log.id_user, users.id))
+      .where(eq(migrasi_log.id, id))
+      .limit(1);
 
-  if (!log) {
-    return c.json({ error: "Log migrasi tidak ditemukan." }, 404);
+    if (!log) {
+      return c.json({ error: "Log migrasi tidak ditemukan." }, 404);
+    }
+
+    return c.json({
+      data: {
+        ...log,
+        summary: safeJsonParse(log.detail_summary, null),
+        errors: safeJsonParse(log.detail_error, log.detail_error ? [log.detail_error] : []),
+      },
+    });
+  } catch (error: any) {
+    console.error("Error fetching migration log detail:", error);
+    return c.json({ error: error.message || "Gagal mengambil rincian log migrasi." }, 500);
   }
-
-  return c.json({
-    data: {
-      ...log,
-      summary: log.detail_summary ? JSON.parse(log.detail_summary) : null,
-      errors: log.detail_error ? JSON.parse(log.detail_error) : [],
-    },
-  });
 });
 
 // ─── 6. ROLLBACK MIGRATION ───────────────────────────────────────────────────
@@ -357,6 +387,9 @@ migrasiRoutes.post("/rollback/:id", async (c) => {
     const result = await rollbackMigration(id, user.id);
     return c.json(result);
   } catch (error: any) {
+    if (error instanceof MigrationError) {
+      return c.json({ error: error.message }, error.statusCode as any);
+    }
     console.error("Error rolling back migration:", error);
     return c.json({ error: error.message || "Gagal membatalkan migrasi data." }, 500);
   }

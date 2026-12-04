@@ -355,11 +355,13 @@ CREATE TABLE IF NOT EXISTS migrasi_log (
 CREATE INDEX IF NOT EXISTS idx_migrasi_log_cabang ON migrasi_log (id_cabang);
 CREATE INDEX IF NOT EXISTS idx_migrasi_log_user ON migrasi_log (id_user);
 
--- Relasi data migrasi -> berkas asal (rollback per berkas)
+-- Relasi data migrasi -> berkas asal (rollback per berkas) & indeks FK penjualan
 ALTER TABLE penjualan ADD COLUMN IF NOT EXISTS id_migrasi integer;
 ALTER TABLE kartu_stok ADD COLUMN IF NOT EXISTS id_migrasi integer;
 CREATE INDEX IF NOT EXISTS idx_penjualan_id_migrasi ON penjualan (id_migrasi);
 CREATE INDEX IF NOT EXISTS idx_kartu_stok_id_migrasi ON kartu_stok (id_migrasi);
+CREATE INDEX IF NOT EXISTS idx_penjualan_detail_id_penjualan ON penjualan_detail (id_penjualan);
+CREATE INDEX IF NOT EXISTS idx_infaq_id_penjualan ON infaq (id_penjualan);
 
 ALTER TABLE kartu_stok ALTER COLUMN hpp_satuan TYPE numeric(20,2), ALTER COLUMN total_nilai TYPE numeric(20,2);
 ALTER TABLE barang 
