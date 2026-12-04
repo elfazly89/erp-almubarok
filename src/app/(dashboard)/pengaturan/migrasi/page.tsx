@@ -1994,7 +1994,7 @@ export default function MigrasiDataPage() {
                             >
                               Rincian
                             </button>
-                            {log.status !== "ROLLED_BACK" && log.status !== "FAILED" && log.summary?.scoped && (
+                            {log.status !== "ROLLED_BACK" && log.status !== "FAILED" && (
                               <button
                                 onClick={() => setLogToRollback(log)}
                                 disabled={!can_create}
@@ -2311,14 +2311,25 @@ export default function MigrasiDataPage() {
               <div className="p-3.5 rounded-2xl bg-rose-500/5 border border-rose-500/20 text-rose-700 dark:text-rose-300 space-y-2">
                 <div className="font-bold flex items-center gap-1.5 text-xs">
                   <AlertCircle className="w-4 h-4 shrink-0 text-rose-600 dark:text-rose-400" />
-                  <span>Dampak Pembatalan:</span>
+                  <span>
+                    {logToRollback.summary?.scoped
+                      ? "Dampak Pembatalan (Per Berkas):"
+                      : "Peringatan Khusus Log Migrasi Lama:"}
+                  </span>
                 </div>
-                <ul className="list-disc list-inside space-y-1 text-[11px] leading-relaxed text-on-surface-variant">
-                  <li>Riwayat mutasi saldo awal di <strong className="text-on-surface">Kartu Stok</strong> cabang ini akan ditarik/dihapus.</li>
-                  <li>Stok fisik di <strong className="text-on-surface">Stok Cabang</strong> untuk cabang ini akan di-reset ke <strong className="text-on-surface">0</strong>.</li>
-                  <li>Seluruh nota transaksi penjualan migrasi (<strong className="text-on-surface">MIG-...</strong>) pada cabang ini akan dihapus jika ada.</li>
-                  <li><strong className="text-emerald-600 dark:text-emerald-400">Master Katalog Barang pusat tetap aman</strong> dan tidak akan dihapus.</li>
-                </ul>
+                {logToRollback.summary?.scoped ? (
+                  <ul className="list-disc list-inside space-y-1 text-[11px] leading-relaxed text-on-surface-variant">
+                    <li>Hanya nota transaksi penjualan (<strong className="text-on-surface">MIG-...</strong>) yang berasal dari berkas <strong className="text-on-surface">{logToRollback.nama_file}</strong> yang akan dihapus.</li>
+                    <li>Hanya riwayat mutasi di <strong className="text-on-surface">Kartu Stok</strong> dan <strong className="text-on-surface">Stok Cabang</strong> milik berkas ini yang di-reset ke <strong className="text-on-surface">0</strong>.</li>
+                    <li>Data berkas migrasi lain dan <strong className="text-emerald-600 dark:text-emerald-400">Master Katalog Barang pusat tetap aman</strong>.</li>
+                  </ul>
+                ) : (
+                  <ul className="list-disc list-inside space-y-1 text-[11px] leading-relaxed text-on-surface-variant">
+                    <li>Log ini dibuat sebelum fitur pelacakan per berkas (<code className="font-mono">id_migrasi</code>), sehingga seluruh nota migrasi lama tanpa penanda berkas pada cabang ini akan ikut dihapus.</li>
+                    <li>Riwayat mutasi saldo awal lama di <strong className="text-on-surface">Kartu Stok</strong> cabang ini akan ditarik dan stok fisik lama di-reset ke <strong className="text-on-surface">0</strong>.</li>
+                    <li>Data dari unggahan baru (yang sudah terhubung per berkas) dan <strong className="text-emerald-600 dark:text-emerald-400">Master Katalog Barang pusat tetap aman</strong>.</li>
+                  </ul>
+                )}
               </div>
             </div>
 
