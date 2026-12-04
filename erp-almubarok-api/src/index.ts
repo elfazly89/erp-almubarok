@@ -31,6 +31,7 @@ import { supplyChainRoutes } from "./routes/supply-chain";
 import { dashboardRoutes } from "./routes/dashboard";
 import { investorRoutes } from "./routes/investor";
 import { migrasiRoutes } from "./routes/migrasi";
+import { reconcileLegacyMigrationLogs } from "./services/migrasi.service";
 import { startDailyProductLevelScheduler } from "./services/product-level.service";
 
 const app = new Hono().basePath("/api");
@@ -523,6 +524,19 @@ async function ensureDatabaseSchema() {
     `);
   } catch (err: any) {
     console.warn("⚠️ Peringatan skema migrasi_log:", err.message);
+  }
+
+  // 9b. Relasi data hasil migrasi -> berkas asal (agar rollback hanya menghapus data berkas tersebut)
+  try {
+    await db.execute(sql`
+      ALTER TABLE penjualan ADD COLUMN IF NOT EXISTS id_migrasi integer;
+      ALTER TABLE kartu_stok ADD COLUMN IF NOT EXISTS id_migrasi integer;
+      CREATE INDEX IF NOT EXISTS idx_penjualan_id_migrasi ON penjualan (id_migrasi);
+      CREATE INDEX IF NOT EXISTS idx_kartu_stok_id_migrasi ON kartu_stok (id_migrasi);
+    `);
+    await reconcileLegacyMigrationLogs();
+  } catch (err: any) {
+    console.warn("⚠️ Peringatan skema id_migrasi / rekonsiliasi log migrasi:", err.message);
   }
 
   // 10. Penyesuaian skema tipe kolom moneter (numeric(20,2)) untuk transaksi, kartu stok & barang

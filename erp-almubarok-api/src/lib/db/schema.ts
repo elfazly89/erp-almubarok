@@ -355,6 +355,8 @@ export const penjualan = pgTable("penjualan", {
   jumlah_bayar: numericNum("jumlah_bayar").default(0),
   id_voucher: integer("id_voucher"),
   poin_didapat: integer("poin_didapat").default(0),
+  // Berkas migrasi asal (migrasi_log.id). NULL = transaksi POS / migrasi lama sebelum fitur ini.
+  id_migrasi: integer("id_migrasi"),
   created_at: text("created_at").default(sql`(CURRENT_TIMESTAMP)`),
 });
 
@@ -1145,6 +1147,8 @@ export const kartu_stok = pgTable("kartu_stok", {
   total_nilai: numericNum("total_nilai").default(0).notNull(),
   keterangan: text("keterangan"),
   id_user: integer("id_user").references(() => users.id).notNull(),
+  // Berkas migrasi asal (migrasi_log.id) untuk saldo awal hasil migrasi.
+  id_migrasi: integer("id_migrasi"),
   created_at: text("created_at").default(sql`(CURRENT_TIMESTAMP)`),
 });
 

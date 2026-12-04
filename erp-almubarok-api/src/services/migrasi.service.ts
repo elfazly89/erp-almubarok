@@ -1548,6 +1548,19 @@ export async function commitMigration(opts: MigrationCommitOptions): Promise<Mig
 
   // Execute entire migration atomically inside PostgreSQL transaction
   await db.transaction(async (tx) => {
+    // Buat baris log lebih dulu agar semua data hasil migrasi dapat ditautkan ke berkas asalnya (id_migrasi)
+    const [logRow] = await tx
+      .insert(migrasi_log)
+      .values({
+        id_cabang: id_cabang,
+        id_user: id_user,
+        nama_file: preview.nama_file,
+        tipe_migrasi: "ALL",
+        status: "SUCCESS",
+      })
+      .returning({ id: migrasi_log.id });
+    const idMigrasi = logRow.id;
+
     // ─── 1. KATEGORI & SUPPLIER LOOKUP / SEED ────────────────────────────────
     const categoryMap = new Map<string, number>();
     const allCats = await tx.select().from(kategori_barang);
@@ -1776,6 +1789,7 @@ export async function commitMigration(opts: MigrationCommitOptions): Promise<Mig
             total_nilai: totalNilai,
             keterangan: "Migrasi Saldo Awal Toko Sistem Lama",
             id_user: id_user,
+            id_migrasi: idMigrasi,
           });
         }
 
@@ -1852,6 +1866,7 @@ export async function commitMigration(opts: MigrationCommitOptions): Promise<Mig
         total_akhir: number;
         jenis_pembayaran: string;
         jumlah_bayar: number;
+        id_migrasi: number;
         created_at: string;
       };
 
@@ -1895,6 +1910,7 @@ export async function commitMigration(opts: MigrationCommitOptions): Promise<Mig
           total_akhir: tr.total_akhir,
           jenis_pembayaran: tr.jenis_pembayaran,
           jumlah_bayar: tr.jumlah_bayar,
+          id_migrasi: idMigrasi,
           created_at: `${tr.tanggal_invoice} ${tr.jam_invoice}`,
         };
 
@@ -1957,7 +1973,8 @@ export async function commitMigration(opts: MigrationCommitOptions): Promise<Mig
             ${u.header.total_akhir}::numeric,
             ${u.header.jenis_pembayaran}::text,
             ${u.header.jumlah_bayar}::numeric,
-            ${u.header.created_at}::text
+            ${u.header.created_at}::text,
+            ${idMigrasi}::int
           )`
         );
 
@@ -1973,10 +1990,11 @@ export async function commitMigration(opts: MigrationCommitOptions): Promise<Mig
               total_akhir = v.total_akhir,
               jenis_pembayaran = v.jenis_pembayaran,
               jumlah_bayar = v.jumlah_bayar,
-              created_at = v.created_at
+              created_at = v.created_at,
+              id_migrasi = v.id_migrasi
           FROM (VALUES ${sql.join(valueTuples, sql`, `)}) AS v(
             id_penjualan, tanggal_invoice, jam_invoice, id_pelanggan, nama_pelanggan,
-            id_user, subtotal, diskon, total_akhir, jenis_pembayaran, jumlah_bayar, created_at
+            id_user, subtotal, diskon, total_akhir, jenis_pembayaran, jumlah_bayar, created_at, id_migrasi
           )
           WHERE p.id_penjualan = v.id_penjualan
         `);
@@ -2002,6 +2020,7 @@ export async function commitMigration(opts: MigrationCommitOptions): Promise<Mig
     const totalFailed = errors.length;
 
     const summaryJson = JSON.stringify({
+      scoped: true, // data tertaut id_migrasi -> rollback hanya menghapus data berkas ini
       master_inserted: masterInserted,
       master_updated: masterUpdated,
       master_skipped: masterSkipped,
@@ -2024,18 +2043,18 @@ export async function commitMigration(opts: MigrationCommitOptions): Promise<Mig
         ? "MASTER"
         : "STOK";
 
-    await tx.insert(migrasi_log).values({
-      id_cabang: id_cabang,
-      id_user: id_user,
-      nama_file: preview.nama_file,
-      tipe_migrasi: tipeMigrasiStr,
-      total_baris: totalLines,
-      berhasil: totalSuccess,
-      gagal: totalFailed,
-      detail_error: errors.length > 0 ? JSON.stringify(errors) : null,
-      detail_summary: summaryJson,
-      status: statusVal,
-    });
+    await tx
+      .update(migrasi_log)
+      .set({
+        tipe_migrasi: tipeMigrasiStr,
+        total_baris: totalLines,
+        berhasil: totalSuccess,
+        gagal: totalFailed,
+        detail_error: errors.length > 0 ? JSON.stringify(errors) : null,
+        detail_summary: summaryJson,
+        status: statusVal,
+      })
+      .where(eq(migrasi_log.id, idMigrasi));
   });
 
   // Clean temp cache
@@ -2101,40 +2120,54 @@ export async function rollbackMigration(
     throw new Error("Migrasi data ini sudah pernah dibatalkan sebelumnya.");
   }
 
+  // Proteksi: migrasi lama (sebelum fitur id_migrasi) tidak punya relasi ke datanya, sehingga rollback otomatis
+  // akan menghapus data berkas migrasi lain di cabang yang sama. Blokir agar data tidak hilang tak sengaja.
+  let logSummary: Record<string, any> = {};
+  try {
+    if (log.detail_summary) logSummary = JSON.parse(log.detail_summary);
+  } catch {}
+  if (!logSummary.scoped) {
+    throw new Error(
+      "Migrasi ini dibuat sebelum fitur pelacakan data per berkas, sehingga tidak dapat dibatalkan otomatis tanpa berisiko menghapus data berkas migrasi lain di cabang yang sama. Unggah ulang berkas dengan mode 'Perbarui' atau hubungi administrator."
+    );
+  }
+
   let stokLedgerDeleted = 0;
+  let stokReset = 0;
   let transaksiDeleted = 0;
 
   await db.transaction(async (tx) => {
     const idCabang = log.id_cabang;
 
-    // 1. Hapus catatan kartu_stok saldo awal cabang ini
-    const ksRef = `MIG-STOK-${idCabang}`;
+    // 1. Ambil kartu_stok saldo awal milik BERKAS INI saja
     const ksRows = await tx
-      .select({ id: kartu_stok.id_kartu })
+      .select({ id: kartu_stok.id_kartu, id_barang: kartu_stok.id_barang })
       .from(kartu_stok)
-      .where(and(eq(kartu_stok.id_cabang, idCabang), eq(kartu_stok.nomor_referensi, ksRef)));
+      .where(and(eq(kartu_stok.id_cabang, idCabang), eq(kartu_stok.id_migrasi, idLog)));
 
     if (ksRows.length > 0) {
+      // 2. Reset stok fisik HANYA untuk barang yang dicatat oleh berkas ini
+      const barangIds = Array.from(new Set(ksRows.map((k) => k.id_barang)));
+      for (let i = 0; i < barangIds.length; i += 500) {
+        const slice = barangIds.slice(i, i + 500);
+        await tx
+          .update(stok_barang)
+          .set({ stok_akhir: 0, terakhir_terjual_cabang: null })
+          .where(and(eq(stok_barang.id_cabang, idCabang), inArray(stok_barang.id_barang, slice)));
+      }
+      stokReset = barangIds.length;
+
       await tx
         .delete(kartu_stok)
-        .where(and(eq(kartu_stok.id_cabang, idCabang), eq(kartu_stok.nomor_referensi, ksRef)));
+        .where(and(eq(kartu_stok.id_cabang, idCabang), eq(kartu_stok.id_migrasi, idLog)));
       stokLedgerDeleted = ksRows.length;
     }
 
-    // 2. Reset stok fisik cabang di stok_barang ke 0
-    await tx
-      .update(stok_barang)
-      .set({
-        stok_akhir: 0,
-        terakhir_terjual_cabang: null,
-      })
-      .where(eq(stok_barang.id_cabang, idCabang));
-
-    // 3. Hapus transaksi penjualan migrasi jika ada
+    // 3. Hapus transaksi penjualan milik BERKAS INI saja
     const sales = await tx
       .select({ id: penjualan.id_penjualan })
       .from(penjualan)
-      .where(and(eq(penjualan.id_cabang, idCabang), sql`${penjualan.no_invoice} LIKE 'MIG-%'`));
+      .where(and(eq(penjualan.id_cabang, idCabang), eq(penjualan.id_migrasi, idLog)));
 
     if (sales.length > 0) {
       const saleIds = sales.map((s) => s.id);
@@ -2157,6 +2190,7 @@ export async function rollbackMigration(
       rolled_back_at: new Date().toISOString(),
       rolled_back_by: idUser,
       stok_ledger_deleted: stokLedgerDeleted,
+      stok_reset: stokReset,
       transaksi_deleted: transaksiDeleted,
     };
 
@@ -2171,8 +2205,72 @@ export async function rollbackMigration(
 
   return {
     success: true,
-    message: `Migrasi [${log.nama_file}] berhasil dibatalkan. Stok cabang di-reset ke 0, ${stokLedgerDeleted} riwayat mutasi ditarik kembali${transaksiDeleted > 0 ? `, dan ${transaksiDeleted} nota transaksi migrasi dihapus` : ""}.`,
-    details: { stokLedgerDeleted, transaksiDeleted },
+    message: `Migrasi [${log.nama_file}] berhasil dibatalkan. ${transaksiDeleted} nota dan ${stokLedgerDeleted} riwayat kartu stok milik berkas ini dihapus, ${stokReset} stok barang di-reset ke 0. Data berkas migrasi lain tidak terpengaruh.`,
+    details: { stokLedgerDeleted, stokReset, transaksiDeleted },
   };
+}
+
+// ─── REKONSILIASI LOG MIGRASI LAMA ───────────────────────────────────────────
+
+/**
+ * Rollback versi lama menghapus SEMUA nota MIG- & me-nol-kan SEMUA stok di cabang. Log migrasi lama
+ * (tanpa penanda `scoped`) yang dibuat SEBELUM rollback lama tersebut sudah kehilangan datanya, namun
+ * statusnya masih SUCCESS. Fungsi ini menandainya DIBATALKAN (ROLLED_BACK) agar seragam & tidak menyesatkan.
+ * Idempoten: aman dijalankan berulang pada setiap startup.
+ */
+export async function reconcileLegacyMigrationLogs(): Promise<number> {
+  const rows = await db
+    .select({
+      id: migrasi_log.id,
+      id_cabang: migrasi_log.id_cabang,
+      status: migrasi_log.status,
+      detail_summary: migrasi_log.detail_summary,
+    })
+    .from(migrasi_log)
+    .orderBy(migrasi_log.id);
+
+  const isScoped = (s: string | null) => {
+    try {
+      return Boolean(s && JSON.parse(s).scoped);
+    } catch {
+      return false;
+    }
+  };
+
+  // id rollback lama terbaru per cabang (status ROLLED_BACK & bukan scoped)
+  const lastLegacyRollback = new Map<number, number>();
+  for (const r of rows) {
+    if (r.status === "ROLLED_BACK" && !isScoped(r.detail_summary)) {
+      lastLegacyRollback.set(r.id_cabang, Math.max(lastLegacyRollback.get(r.id_cabang) || 0, r.id));
+    }
+  }
+
+  let fixed = 0;
+  for (const r of rows) {
+    if (r.status !== "SUCCESS" && r.status !== "PARTIAL") continue;
+    if (isScoped(r.detail_summary)) continue;
+    const rollbackId = lastLegacyRollback.get(r.id_cabang);
+    if (!rollbackId || rollbackId <= r.id) continue;
+
+    let summary: Record<string, any> = {};
+    try {
+      if (r.detail_summary) summary = JSON.parse(r.detail_summary);
+    } catch {}
+    summary.rolled_back_at = new Date().toISOString();
+    summary.rolled_back_by = null;
+    summary.rolled_back_reason =
+      "Data terhapus oleh rollback versi lama (menghapus seluruh data migrasi cabang). Ditandai otomatis; unggah ulang berkas bila diperlukan.";
+
+    await db
+      .update(migrasi_log)
+      .set({ status: "ROLLED_BACK", detail_summary: JSON.stringify(summary) })
+      .where(eq(migrasi_log.id, r.id));
+    fixed++;
+  }
+
+  if (fixed > 0) {
+    console.log(`✅ Rekonsiliasi migrasi: ${fixed} log lama terdampak rollback lama ditandai DIBATALKAN.`);
+  }
+  return fixed;
 }
 

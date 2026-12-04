@@ -1904,7 +1904,7 @@ export default function MigrasiDataPage() {
                             >
                               Rincian
                             </button>
-                            {log.status !== "ROLLED_BACK" && log.status !== "FAILED" && (
+                            {log.status !== "ROLLED_BACK" && log.status !== "FAILED" && log.summary?.scoped && (
                               <button
                                 onClick={() => setLogToRollback(log)}
                                 disabled={!can_create}
